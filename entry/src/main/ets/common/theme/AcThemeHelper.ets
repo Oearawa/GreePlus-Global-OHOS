@@ -131,7 +131,7 @@ export function formatShortChannelText(channel: GreeOnlineChannel): string {
     case GreeOnlineChannel.LAN:
       return '本地';
     case GreeOnlineChannel.CLOUD:
-      return '云端';
+      return '远程';
     case GreeOnlineChannel.OFFLINE:
     default:
       return '离线';
@@ -141,9 +141,9 @@ export function formatShortChannelText(channel: GreeOnlineChannel): string {
 export function formatControlNavChannelText(channel: GreeOnlineChannel): string {
   switch (channel) {
     case GreeOnlineChannel.LAN:
-      return '本地直连';
+      return '本地连接';
     case GreeOnlineChannel.CLOUD:
-      return '云端在线';
+      return '远程连接';
     case GreeOnlineChannel.OFFLINE:
     default:
       return '设备离线';

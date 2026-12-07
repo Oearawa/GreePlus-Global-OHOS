@@ -18,6 +18,7 @@ import {
   GREE_MQTT_TLS_PORT
 } from '../common/constants/GreeConstants';
 import { GreeCryptoUtil } from '../common/utils/GreeCryptoUtil';
+import { UserMessageUtil } from '../common/utils/UserMessageUtil';
 import { GreeInnerTypeProbe, GreeMqttPackEnvelope } from '../model/GreeProtocolTypes';
 
 const DOMAIN: number = 0x4752;
@@ -163,12 +164,13 @@ export class GreeMqttTlsClient {
     token: string
   ): Promise<MqttRequestResult> {
     if (candidates.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'connectMqtt skipped: no candidate endpoints');
       return {
         success: false,
         authFailed: false,
         newlyConnected: false,
         payloadJson: '',
-        errorMessage: '未配置任何有效的云端 MQTT 服务器地址'
+        errorMessage: UserMessageUtil.ERR_NETWORK_OFFLINE
       };
     }
 
@@ -297,12 +299,13 @@ export class GreeMqttTlsClient {
       );
     }
 
+    hilog.warn(DOMAIN, TAG, 'All MQTT candidates failed: %{public}s', failureReasons.join(' | '));
     return {
       success: false,
       authFailed: false,
       newlyConnected: false,
       payloadJson: '',
-      errorMessage: `云端 MQTT 连接失败: ${failureReasons.join(' | ')}`
+      errorMessage: UserMessageUtil.ERR_NETWORK_OFFLINE
     };
   }
 
@@ -359,7 +362,7 @@ export class GreeMqttTlsClient {
           : (err !== null && err !== undefined ? err.message : '连接中断');
         hilog.warn(DOMAIN, TAG, 'paho connectLost (%{public}s:%{public}d): %{public}s',
           cleanHost, targetPort, reason);
-        this.handleTransportClosed(`MQTT 连接已断开 (${cleanHost}:${targetPort}): ${reason}`);
+        this.handleTransportClosed(UserMessageUtil.ERR_NETWORK_OFFLINE);
       });
 
       const connOpts: MqttConnectOptions = candidate.useTls
@@ -396,15 +399,15 @@ export class GreeMqttTlsClient {
 
       if (resp.code !== 0) {
         const authFailed: boolean = this.isPahoAuthError(resp);
+        hilog.warn(DOMAIN, TAG, 'paho connect failed code=%{public}d reason=%{public}d msg=%{public}s',
+          resp.code, resp.reasonCode, resp.message);
         await this.disposePahoClient(client);
         return {
           success: false,
           authFailed: authFailed,
           newlyConnected: false,
           payloadJson: '',
-          errorMessage: authFailed
-            ? `MQTT 鉴权被拒绝 (code=${resp.code}, reason=${resp.reasonCode}): 请重新登录`
-            : `MQTT 连接失败 (code=${resp.code}): ${resp.message}`
+          errorMessage: authFailed ? UserMessageUtil.ERR_SESSION_EXPIRED : UserMessageUtil.ERR_NETWORK_OFFLINE
         };
       }
 
@@ -426,6 +429,7 @@ export class GreeMqttTlsClient {
     } catch (err) {
       const authFailed: boolean = this.isPahoAuthObject(err);
       const formatted: string = this.formatSocketError(err);
+      hilog.warn(DOMAIN, TAG, 'paho connect exception: %{public}s', formatted);
       if (client !== null) {
         await this.disposePahoClient(client);
       }
@@ -435,8 +439,8 @@ export class GreeMqttTlsClient {
         newlyConnected: false,
         payloadJson: '',
         errorMessage: authFailed
-          ? `MQTT 鉴权被拒绝 (${formatted})，请重新登录`
-          : formatted
+          ? UserMessageUtil.ERR_SESSION_EXPIRED
+          : UserMessageUtil.toUserMessage(formatted, UserMessageUtil.ERR_NETWORK_OFFLINE)
       };
     }
   }
@@ -479,23 +483,26 @@ export class GreeMqttTlsClient {
       try {
         resolvedIps = await this.resolveIpv4WithTimeout(cleanHost, DNS_TIMEOUT_MS);
       } catch (dnsErr) {
+        hilog.warn(DOMAIN, TAG, 'DNS resolve failed (%{public}s): %{public}s',
+          cleanHost, this.formatSocketError(dnsErr));
         return {
           success: false,
           authFailed: false,
           newlyConnected: false,
           payloadJson: '',
-          errorMessage: `DNS 解析失败 (${cleanHost}): ${this.formatSocketError(dnsErr)}`
+          errorMessage: UserMessageUtil.ERR_NETWORK_OFFLINE
         };
       }
     }
 
     if (resolvedIps.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'DNS resolved 0 IPs for %{public}s', cleanHost);
       return {
         success: false,
         authFailed: false,
         newlyConnected: false,
         payloadJson: '',
-        errorMessage: `DNS 解析无可用 IP (${cleanHost})`
+        errorMessage: UserMessageUtil.ERR_NETWORK_OFFLINE
       };
     }
 
@@ -527,13 +534,14 @@ export class GreeMqttTlsClient {
     }
 
     if (transportErr.length > 0) {
+      hilog.warn(DOMAIN, TAG, 'MQTT transport establish failed: %{public}s', transportErr);
       await this.closeActiveSocketsQuietly();
       return {
         success: false,
         authFailed: false,
         newlyConnected: false,
         payloadJson: '',
-        errorMessage: transportErr
+        errorMessage: UserMessageUtil.toUserMessage(transportErr, UserMessageUtil.ERR_NETWORK_OFFLINE)
       };
     }
 
@@ -712,12 +720,13 @@ export class GreeMqttTlsClient {
       };
 
       const ackTimer: number = setTimeout(() => {
+        hilog.warn(DOMAIN, TAG, 'MQTT CONNACK timeout (%{public}s:%{public}d, hdr=%{public}s)', host, port, maskedHex);
         finishAck({
           success: false,
           authFailed: false,
           newlyConnected: false,
           payloadJson: '',
-          errorMessage: `等待 MQTT CONNACK 响应超时 (${host}:${port}, hdr=${maskedHex})`
+          errorMessage: UserMessageUtil.ERR_TIMEOUT
         });
       }, MQTT_CONNACK_TIMEOUT_MS);
 
@@ -727,17 +736,21 @@ export class GreeMqttTlsClient {
           authFailed: authFailed,
           newlyConnected: ok,
           payloadJson: '',
-          errorMessage: errMsg
+          errorMessage: authFailed
+            ? UserMessageUtil.ERR_SESSION_EXPIRED
+            : UserMessageUtil.toUserMessage(errMsg, UserMessageUtil.ERR_NETWORK_OFFLINE)
         });
       };
 
       this.sendRawBytes(connectPacket).catch((err: Object) => {
+        hilog.warn(DOMAIN, TAG, 'MQTT CONNECT send failed (%{public}s:%{public}d): %{public}s',
+          host, port, this.formatSocketError(err));
         finishAck({
           success: false,
           authFailed: false,
           newlyConnected: false,
           payloadJson: '',
-          errorMessage: `发送 MQTT CONNECT 失败 (${host}:${port}): ${this.formatSocketError(err)}`
+          errorMessage: UserMessageUtil.ERR_NETWORK_OFFLINE
         });
       });
     });
@@ -786,14 +799,14 @@ export class GreeMqttTlsClient {
       }
       const formatted: string = this.formatSocketError(err);
       hilog.warn(DOMAIN, TAG, 'TLSSocket error: %{public}s', formatted);
-      this.handleTransportClosed(`MQTT TLS Socket 错误 (${this.currentHost}:${this.currentPort}): ${formatted}`);
+      this.handleTransportClosed(UserMessageUtil.ERR_NETWORK_OFFLINE);
     });
     sock.on('close', () => {
       if (this.tlsSocket !== sock) {
         return;
       }
       hilog.info(DOMAIN, TAG, 'TLSSocket closed');
-      this.handleTransportClosed(`MQTT TLS 连接已关闭 (${this.currentHost}:${this.currentPort})`);
+      this.handleTransportClosed(UserMessageUtil.ERR_NETWORK_OFFLINE);
     });
   }
 
@@ -811,14 +824,14 @@ export class GreeMqttTlsClient {
       }
       const formatted: string = this.formatSocketError(err);
       hilog.warn(DOMAIN, TAG, 'TCPSocket error: %{public}s', formatted);
-      this.handleTransportClosed(`MQTT TCP Socket 错误 (${this.currentHost}:${this.currentPort}): ${formatted}`);
+      this.handleTransportClosed(UserMessageUtil.ERR_NETWORK_OFFLINE);
     });
     sock.on('close', () => {
       if (this.tcpSocket !== sock) {
         return;
       }
       hilog.info(DOMAIN, TAG, 'TCPSocket closed');
-      this.handleTransportClosed(`MQTT TCP 连接已关闭 (${this.currentHost}:${this.currentPort})`);
+      this.handleTransportClosed(UserMessageUtil.ERR_NETWORK_OFFLINE);
     });
   }
 
@@ -954,7 +967,7 @@ export class GreeMqttTlsClient {
         authFailed: false,
         newlyConnected: false,
         payloadJson: '',
-        errorMessage: 'MQTT 尚未建立有效连接'
+        errorMessage: UserMessageUtil.ERR_NETWORK_OFFLINE
       };
     }
 
@@ -969,12 +982,13 @@ export class GreeMqttTlsClient {
 
     const encryptedPack: string = await GreeCryptoUtil.encryptPack(innerCommandJson, deviceKey);
     if (encryptedPack.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'MQTT command encryptPack returned empty for %{public}s', childMac);
       return {
         success: false,
         authFailed: false,
         newlyConnected: false,
         payloadJson: '',
-        errorMessage: 'MQTT 指令 AES-128-ECB 加密失败'
+        errorMessage: UserMessageUtil.ERR_FALLBACK
       };
     }
 
@@ -1000,12 +1014,14 @@ export class GreeMqttTlsClient {
       return await new Promise<MqttRequestResult>((resolve: (res: MqttRequestResult) => void) => {
         const timerId: number = setTimeout(() => {
           this.pendingRequests.delete(cid);
+          hilog.warn(DOMAIN, TAG, 'MQTT paho response timeout for %{public}s @ %{public}s:%{public}d',
+            childMac, this.currentHost, this.currentPort);
           resolve({
             success: false,
             authFailed: false,
             newlyConnected: false,
             payloadJson: '',
-            errorMessage: `云端 MQTT 响应超时 (${childMac} @ ${this.currentHost}:${this.currentPort})`
+            errorMessage: UserMessageUtil.ERR_TIMEOUT
           });
         }, REQUEST_TIMEOUT_MS);
 
@@ -1029,12 +1045,13 @@ export class GreeMqttTlsClient {
           if (pending !== undefined) {
             clearTimeout(pending.timerId);
             this.pendingRequests.delete(cid);
+            hilog.warn(DOMAIN, TAG, 'MQTT paho publish failed: %{public}s', this.formatSocketError(err));
             pending.resolve({
               success: false,
               authFailed: false,
               newlyConnected: false,
               payloadJson: '',
-              errorMessage: `发送 MQTT PUBLISH 失败: ${this.formatSocketError(err)}`
+              errorMessage: UserMessageUtil.ERR_NETWORK_OFFLINE
             });
           }
         });
@@ -1048,12 +1065,14 @@ export class GreeMqttTlsClient {
     return await new Promise<MqttRequestResult>((resolve: (res: MqttRequestResult) => void) => {
       const timerId: number = setTimeout(() => {
         this.pendingRequests.delete(cid);
+        hilog.warn(DOMAIN, TAG, 'MQTT native response timeout for %{public}s @ %{public}s:%{public}d',
+          childMac, this.currentHost, this.currentPort);
         resolve({
           success: false,
           authFailed: false,
           newlyConnected: false,
           payloadJson: '',
-          errorMessage: `云端 MQTT 响应超时 (${childMac} @ ${this.currentHost}:${this.currentPort})`
+          errorMessage: UserMessageUtil.ERR_TIMEOUT
         });
       }, REQUEST_TIMEOUT_MS);
 
@@ -1071,12 +1090,13 @@ export class GreeMqttTlsClient {
         if (pending !== undefined) {
           clearTimeout(pending.timerId);
           this.pendingRequests.delete(cid);
+          hilog.warn(DOMAIN, TAG, 'MQTT native publish failed: %{public}s', this.formatSocketError(err));
           pending.resolve({
             success: false,
             authFailed: false,
             newlyConnected: false,
             payloadJson: '',
-            errorMessage: `发送 MQTT PUBLISH 失败: ${this.formatSocketError(err)}`
+            errorMessage: UserMessageUtil.ERR_NETWORK_OFFLINE
           });
         }
       });
@@ -1092,7 +1112,7 @@ export class GreeMqttTlsClient {
         const pingReq: Uint8Array = new Uint8Array([0xc0, 0x00]);
         this.sendRawBytes(pingReq).catch((err: Object) => {
           hilog.warn(DOMAIN, TAG, 'MQTT PINGREQ failed: %{public}s', this.formatSocketError(err));
-          this.handleTransportClosed('MQTT 心跳发送失败，连接已断开');
+          this.handleTransportClosed(UserMessageUtil.ERR_NETWORK_OFFLINE);
         });
       }
     }, MQTT_PING_INTERVAL_MS);
@@ -1130,16 +1150,22 @@ export class GreeMqttTlsClient {
   }
 
   async disconnect(): Promise<void> {
+    this.connectPromise = null;
+    this.connectSignature = '';
     if ((this.activeBackend === 'tls' || this.activeBackend === 'tcp') && this.hasOpenTransport()) {
       try {
         await this.sendRawBytes(new Uint8Array([0xe0, 0x00]));
       } catch {
       }
     }
-    this.handleTransportClosed('MQTT 连接已断开');
+    this.handleTransportClosed(UserMessageUtil.ERR_NETWORK_OFFLINE);
     this.rxBuffer = new Uint8Array(0);
     await this.closeActiveSocketsQuietly();
     this.activeBackend = 'none';
+  }
+
+  async forceResetConnection(): Promise<void> {
+    await this.disconnect();
   }
 
   private async closeActiveSocketsQuietly(): Promise<void> {

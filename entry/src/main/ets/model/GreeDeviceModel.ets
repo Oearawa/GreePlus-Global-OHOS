@@ -163,6 +163,9 @@ export class GreeDeviceModel {
   @Trace health: number = 0;
   @Trace stHt: number = 0;
 
+  /** Memory-only timestamp of the latest user control action (for anti-bounce protection). */
+  lastControlAt: number = 0;
+
   constructor(mac: string, name?: string) {
     this.mac = mac;
     if (name !== undefined && name.length > 0) {
@@ -188,6 +191,14 @@ export class GreeDeviceModel {
 
   getTempUnitSymbol(): string {
     return this.temUn === GreeTempUnit.FAHRENHEIT ? '°F' : '°C';
+  }
+
+  isWithinControlProtectionWindow(windowMs: number = 2000): boolean {
+    return this.lastControlAt > 0 && Date.now() - this.lastControlAt < windowMs;
+  }
+
+  getCardDisplaySignature(): string {
+    return `${this.pow}|${this.setTem}|${this.indoorTemp}|${this.mod}|${this.wdSpd}|${this.swUpDn}|${this.temUn}|${this.name}`;
   }
 
   /**

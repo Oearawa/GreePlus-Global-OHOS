@@ -3,6 +3,7 @@ import { window } from '@kit.ArkUI';
 import { rpc } from '@kit.IPCKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { CardRefreshUtil } from '../common/utils/CardRefreshUtil';
+import { NetworkMonitorUtil } from '../common/utils/NetworkMonitorUtil';
 import { StorageUtil } from '../common/utils/StorageUtil';
 import { GreeDeviceModel } from '../model/GreeDeviceModel';
 import AcIntentExecutor from '../service/AcIntentExecutor';
@@ -233,8 +234,19 @@ export default class EntryAbility extends UIAbility {
     this.navigateIfPending();
   }
 
+  onForeground(): void {
+    hilog.info(DOMAIN, TAG, '%{public}s', 'EntryAbility onForeground');
+    AcControlViewModel.getInstance().onAppForeground(this.context);
+  }
+
+  onBackground(): void {
+    hilog.info(DOMAIN, TAG, '%{public}s', 'EntryAbility onBackground');
+    AcControlViewModel.getInstance().onAppBackground();
+  }
+
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'EntryAbility onDestroy');
+    NetworkMonitorUtil.stopListening();
     try {
       this.callee.off('ac_card_control');
     } catch {

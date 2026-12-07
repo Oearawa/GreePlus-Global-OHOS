@@ -27,3 +27,9 @@ Thumbs.db
 *.jks
 local.properties
 signing/
+
+# Environment & log files
+.env
+.env.*
+*.log
+logs/

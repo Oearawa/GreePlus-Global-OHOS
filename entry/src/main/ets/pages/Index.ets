@@ -1,6 +1,6 @@
-import { pasteboard } from '@kit.BasicServicesKit';
 import { CardRefreshUtil } from '../common/utils/CardRefreshUtil';
 import { HapticUtil } from '../common/utils/HapticUtil';
+import { UserMessageUtil } from '../common/utils/UserMessageUtil';
 import { DeviceCard } from '../components/DeviceCard';
 import { GreeDeviceModel } from '../model/GreeDeviceModel';
 import { GreeCloudSyncResult } from '../model/GreeProtocolTypes';
@@ -11,17 +11,6 @@ export interface DeviceControlRouteParams {
   mac: string;
 }
 
-interface ShortcutTemplate {
-  title: string;
-  uri: string;
-}
-
-const SHORTCUT_TEMPLATES: ShortcutTemplate[] = [
-  { title: '打开空调（制冷 25°C）', uri: 'greeplus://control?power=on&temp=25&mode=cool' },
-  { title: '关闭空调', uri: 'greeplus://control?power=off' },
-  { title: '制热模式 26°C', uri: 'greeplus://control?power=on&temp=26&mode=heat' }
-];
-
 @Entry
 @ComponentV2
 struct Index {
@@ -29,7 +18,7 @@ struct Index {
 
   @Local private isPullRefreshing: boolean = false;
   @Local private showAddIpModal: boolean = false;
-  @Local private manualIpInput: string = '192.168.1.';
+  @Local private manualIpInput: string = '';
   @Local private manualNameInput: string = '';
   @Local private manualErrorText: string = '';
   @Local private isProbingIp: boolean = false;
@@ -37,6 +26,11 @@ struct Index {
 
   aboutToAppear(): void {
     this.vm.refreshNetworkInfo();
+  }
+
+  onPageShow(): void {
+    this.vm.refreshNetworkInfo();
+    this.vm.refreshAllDevicesStatus(false).catch(() => {});
   }
 
   private getHomeDisplayTitle(): string {
@@ -57,21 +51,31 @@ struct Index {
   private getAddMenuItems(): MenuElement[] {
     return [
       {
-        value: this.vm.isScanning ? '正在扫描...' : '扫描局域网',
+        value: this.vm.isScanning ? '正在查找...' : '查找附近空调',
         action: (): void => {
           HapticUtil.tick();
-          this.vm.scanLan().catch(() => {});
+          this.vm.scanLan().then(() => {
+            if (this.vm.statusBanner.length > 0) {
+              try {
+                this.getUIContext().getPromptAction().showToast({
+                  message: this.vm.statusBanner,
+                  duration: 2200
+                });
+              } catch {
+              }
+            }
+          }).catch(() => {});
         }
       },
       {
-        value: '手动添加 IP',
+        value: '手动添加设备',
         action: (): void => {
           this.manualErrorText = '';
           this.showAddIpModal = true;
         }
       },
       {
-        value: this.vm.isSyncingCloud ? '正在同步...' : '同步云端设备',
+        value: this.vm.isSyncingCloud ? '正在同步...' : '同步账号设备',
         action: (): void => {
           HapticUtil.tick();
           if (this.vm.cloudSession === null) {
@@ -82,24 +86,12 @@ struct Index {
         }
       },
       {
-        value: '桌面卡片与小艺语音',
+        value: '桌面卡片与使用提示',
         action: (): void => {
           this.showVoiceCardGuideSheet = true;
         }
       }
     ];
-  }
-
-  private async copyShortcutUri(uri: string): Promise<void> {
-    try {
-      const pasteData: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, uri);
-      await pasteboard.getSystemPasteboard().setData(pasteData);
-      this.getUIContext().getPromptAction().showToast({
-        message: '已复制快捷指令',
-        duration: 1800
-      });
-    } catch {
-    }
   }
 
   private async handleRefreshWidgetsNow(): Promise<void> {
@@ -109,7 +101,7 @@ struct Index {
         await CardRefreshUtil.refreshAllCards(hostContext);
       }
       this.getUIContext().getPromptAction().showToast({
-        message: '已刷新桌面卡片状态',
+        message: '已刷新桌面卡片',
         duration: 1800
       });
     } catch {
@@ -121,7 +113,7 @@ struct Index {
     Scroll() {
       Column({ space: 14 }) {
         Column({ space: 10 }) {
-          Text('桌面万能卡片')
+          Text('添加与使用桌面卡片')
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
             .fontColor('#182431')
@@ -133,7 +125,7 @@ struct Index {
             .lineHeight(20)
             .width('100%')
 
-          Button('立即同步桌面卡片状态', { type: ButtonType.Capsule })
+          Button('刷新桌面卡片', { type: ButtonType.Capsule })
             .width('100%')
             .height(40)
             .backgroundColor('#EDF4FF')
@@ -150,49 +142,17 @@ struct Index {
         .borderRadius(18)
 
         Column({ space: 10 }) {
-          Text('小艺语音快捷指令')
+          Text('多设备防互踢小贴士')
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
             .fontColor('#182431')
             .width('100%')
 
-          Text('复制下方指令后，在「小艺 -> 我的 -> 快捷指令」中添加语音口令并关联「打开链接」，即可语音控温。')
+          Text('同一账号同时仅支持在一台设备上保持在线。如果您同时在官方手机应用与本应用中控制空调，建议在官方应用中创建一个家庭共享副账号供本应用单独登录使用，即可避免互相挤下线。')
             .fontSize(13)
             .fontColor('#555555')
             .lineHeight(20)
             .width('100%')
-
-          ForEach(SHORTCUT_TEMPLATES, (item: ShortcutTemplate) => {
-            Row({ space: 10 }) {
-              Column({ space: 3 }) {
-                Text(item.title)
-                  .fontSize(13)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#182431')
-                Text(item.uri)
-                  .fontSize(11)
-                  .fontColor('#8A94A6')
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-              }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start)
-
-              Button('复制', { type: ButtonType.Capsule })
-                .height(30)
-                .fontSize(12)
-                .fontColor('#0A59F7')
-                .backgroundColor('#EDF4FF')
-                .padding({ left: 12, right: 12 })
-                .onClick(() => {
-                  this.copyShortcutUri(item.uri);
-                })
-            }
-            .width('100%')
-            .padding(12)
-            .backgroundColor('#F5F7FA')
-            .borderRadius(12)
-          }, (item: ShortcutTemplate) => item.uri)
         }
         .width('100%')
         .padding(16)
@@ -229,12 +189,14 @@ struct Index {
       this.openCloudLogin();
       return;
     }
-    try {
-      this.getUIContext().getPromptAction().showToast({
-        message: res.success ? `已同步 ${res.syncedCount} 台设备` : res.message,
-        duration: 2200
-      });
-    } catch {
+    if (!res.success) {
+      try {
+        this.getUIContext().getPromptAction().showToast({
+          message: UserMessageUtil.toUserMessage(res.message, UserMessageUtil.ERR_NETWORK_OFFLINE),
+          duration: 2200
+        });
+      } catch {
+      }
     }
   }
 
@@ -247,14 +209,15 @@ struct Index {
     try {
       const result: ManualIpProbeResult = await this.vm.addManualIp(this.manualIpInput, this.manualNameInput);
       if (result.device === null) {
-        this.manualErrorText = result.message;
+        this.manualErrorText = UserMessageUtil.toUserMessage(result.message, UserMessageUtil.ERR_INVALID_ADDRESS);
         return;
       }
       this.showAddIpModal = false;
+      this.manualIpInput = '';
       this.manualNameInput = '';
       try {
         this.getUIContext().getPromptAction().showToast({
-          message: `已添加 ${result.device.name}`,
+          message: result.responded ? '已添加设备' : '已保存，暂未收到空调响应',
           duration: 2200
         });
       } catch {
@@ -316,7 +279,7 @@ struct Index {
           .bindSheet($$this.showVoiceCardGuideSheet, this.voiceAndCardGuideSheet(), {
             height: SheetSize.MEDIUM,
             showClose: true,
-            title: { title: '桌面卡片与小艺语音' }
+            title: { title: '桌面卡片与使用提示' }
           })
         }
         .width('100%')
@@ -328,7 +291,7 @@ struct Index {
             SymbolGlyph($r('sys.symbol.info_circle'))
               .fontSize(16)
               .fontColor(['#E84026'])
-            Text('云端登录已过期，请重新登录以恢复远程控制')
+            Text('登录已过期，请重新登录')
               .fontSize(12)
               .fontColor('#B91C1C')
               .layoutWeight(1)
@@ -365,14 +328,14 @@ struct Index {
                   .alignContent(Alignment.Center)
 
                   Column({ space: 8 }) {
-                    Text(this.vm.cloudSession === null ? '欢迎使用 Gree+ 智控' : '暂无可用空调设备')
+                    Text(this.vm.cloudSession === null ? '还没有添加空调' : '暂无可用空调')
                       .fontSize(20)
                       .fontWeight(FontWeight.Bold)
                       .fontColor('#182431')
 
                     Text(this.vm.cloudSession === null
-                      ? '登录您的 Gree+ 海外账号即可自动同步家中空调，也可通过右上角 + 号发现局域网设备'
-                      : '下拉刷新同步云端空调，或点击右上角 + 号搜索同一 Wi-Fi 下的设备')
+                      ? '登录账号或查找附近空调即可开始控制'
+                      : '下拉刷新或点击右上角 + 号查找附近空调')
                       .fontSize(13)
                       .fontColor('#6E7787')
                       .textAlign(TextAlign.Center)
@@ -381,7 +344,7 @@ struct Index {
                   }
                   .alignItems(HorizontalAlign.Center)
 
-                  Button(this.vm.cloudSession === null ? '登录 Gree+ 账号' : '同步云端设备')
+                  Button(this.vm.cloudSession === null ? '登录账号' : '同步账号设备')
                     .type(ButtonType.Capsule)
                     .fontSize(15)
                     .fontWeight(FontWeight.Medium)
@@ -435,13 +398,25 @@ struct Index {
         }
         .layoutWeight(1)
         .onRefreshing(() => {
-          const refreshTask: Promise<void> = this.vm.cloudSession !== null
-            ? this.vm.syncCloudDevicesNow().then(() => {})
-            : this.vm.scanLan();
+          const refreshTask: Promise<void> = this.vm.devices.length > 0
+            ? this.vm.refreshAllDevicesStatus(true).then((ok: boolean) => {
+              if (!ok && this.vm.statusBanner.length > 0) {
+                try {
+                  this.getUIContext().getPromptAction().showToast({
+                    message: this.vm.statusBanner,
+                    duration: 2000
+                  });
+                } catch {
+                }
+              }
+            })
+            : (this.vm.cloudSession !== null
+              ? this.vm.syncCloudDevicesNow().then(() => {})
+              : this.vm.scanLan());
           refreshTask.finally(() => {
             setTimeout(() => {
               this.isPullRefreshing = false;
-            }, 600);
+            }, 400);
           });
         })
       }
@@ -463,13 +438,13 @@ struct Index {
               .fontColor('#182431')
               .width('100%')
 
-            Text('若空调未自动出现在列表中，可输入设备在路由器中分配的局域网地址进行连接。')
+            Text('请输入空调所在网络的连接地址，添加到当前列表')
               .fontSize(13)
               .fontColor('#6E7787')
               .lineHeight(19)
               .width('100%')
 
-            TextInput({ placeholder: '设备局域网地址（例如 192.168.1.100）', text: this.manualIpInput })
+            TextInput({ placeholder: '请输入空调的网络地址', text: this.manualIpInput })
               .height(46)
               .borderRadius(12)
               .backgroundColor('#F5F7FA')

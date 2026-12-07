@@ -57,6 +57,9 @@ struct DeviceControlPage {
   @Local private showRenameModal: boolean = false;
   @Local private showDeleteConfirmModal: boolean = false;
   @Local private renameInput: string = '';
+  @Local private isPullRefreshing: boolean = false;
+  private pollTimerId: number = -1;
+  private readonly pollIntervalMs: number = 12000;
 
   aboutToAppear(): void {
     const rawParams: Object = this.getUIContext().getRouter().getParams();
@@ -68,6 +71,41 @@ struct DeviceControlPage {
       }
     }
     this.targetMac = this.vm.selectedMac;
+  }
+
+  onPageShow(): void {
+    this.refreshActiveDevice(false).catch(() => {});
+    this.startForegroundPolling();
+  }
+
+  onPageHide(): void {
+    this.stopForegroundPolling();
+  }
+
+  aboutToDisappear(): void {
+    this.stopForegroundPolling();
+  }
+
+  private startForegroundPolling(): void {
+    this.stopForegroundPolling();
+    this.pollTimerId = setInterval(() => {
+      this.refreshActiveDevice(false).catch(() => {});
+    }, this.pollIntervalMs);
+  }
+
+  private stopForegroundPolling(): void {
+    if (this.pollTimerId !== -1) {
+      clearInterval(this.pollTimerId);
+      this.pollTimerId = -1;
+    }
+  }
+
+  private async refreshActiveDevice(isManual: boolean): Promise<void> {
+    const dev: GreeDeviceModel | null = this.getCurrentDevice();
+    if (dev === null) {
+      return;
+    }
+    await this.vm.refreshSingleDevice(dev.mac, isManual, isManual);
   }
 
   private getCurrentDevice(): GreeDeviceModel | null {
@@ -188,7 +226,7 @@ struct DeviceControlPage {
         action: () => {
           const dev: GreeDeviceModel | null = this.getCurrentDevice();
           if (dev !== null) {
-            this.vm.refreshSingleDevice(dev.mac);
+            this.vm.refreshSingleDevice(dev.mac, true, true).catch(() => {});
           }
         }
       },
@@ -257,7 +295,7 @@ struct DeviceControlPage {
     if (dev !== null && dev.ip.length > 0) {
       return dev.ip;
     }
-    return '未连接局域网';
+    return '暂未获取';
   }
 
   private getDeviceVerText(): string {
@@ -371,14 +409,15 @@ struct DeviceControlPage {
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)
         } else {
-          Scroll() {
-            Column({ space: 12 }) {
+          Refresh({ refreshing: $$this.isPullRefreshing }) {
+            Scroll() {
+              Column({ space: 12 }) {
               if (this.isDeviceOffline()) {
                 Row({ space: 8 }) {
                   SymbolGlyph($r('sys.symbol.info_circle'))
                     .fontSize(16)
                     .fontColor(['#FA6400'])
-                  Text('设备当前离线，请检查空调供电或无线网络连接')
+                  Text('空调当前离线，请检查供电或网络连接')
                     .fontSize(12)
                     .fontColor('#B85000')
                     .layoutWeight(1)
@@ -556,9 +595,11 @@ struct DeviceControlPage {
                     .fontWeight(FontWeight.Medium)
                     .fontColor('#182431')
                   Blank()
-                  Text(this.isDeviceOn() ? '点击即可切换' : '未开启')
-                    .fontSize(12)
-                    .fontColor('#999999')
+                  if (!this.isDeviceOn()) {
+                    Text('未开启')
+                      .fontSize(12)
+                      .fontColor('#999999')
+                  }
                 }
                 .width('100%')
 
@@ -628,9 +669,19 @@ struct DeviceControlPage {
             .padding({ left: 16, right: 16, top: 4, bottom: 28 })
           }
           .width('100%')
-          .layoutWeight(1)
+          .height('100%')
           .scrollBar(BarState.Off)
           .edgeEffect(EdgeEffect.Spring)
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .onRefreshing(() => {
+            this.refreshActiveDevice(true).finally(() => {
+              setTimeout(() => {
+                this.isPullRefreshing = false;
+              }, 400);
+            });
+          })
         }
       }
       .width('100%')
@@ -673,15 +724,15 @@ struct DeviceControlPage {
 
             this.infoRow('设备名称', this.getDeviceName())
             Divider().color('#F1F3F5')
-            this.infoRow('连接状态', formatControlNavChannelText(this.getDeviceChannel()))
+            this.infoRow('连接方式', formatControlNavChannelText(this.getDeviceChannel()))
             Divider().color('#F1F3F5')
-            this.infoRow('品牌型号', this.getDeviceModelText())
-            Divider().color('#F1F3F5')
-            this.infoRow('MAC 地址', this.getDeviceMacText())
-            Divider().color('#F1F3F5')
-            this.infoRow('局域网 IP', this.getDeviceIpText())
+            this.infoRow('设备型号', this.getDeviceModelText())
             Divider().color('#F1F3F5')
             this.infoRow('固件版本', this.getDeviceVerText())
+            Divider().color('#F1F3F5')
+            this.infoRow('网络地址', this.getDeviceIpText())
+            Divider().color('#F1F3F5')
+            this.infoRow('设备标识', this.getDeviceMacText())
 
             Button('知道了', { type: ButtonType.Capsule })
               .width('100%')

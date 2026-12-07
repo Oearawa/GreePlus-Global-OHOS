@@ -14,8 +14,10 @@ import {
   SCAN_RETRY_COUNT
 } from '../common/constants/GreeConstants';
 import { GreeCryptoUtil } from '../common/utils/GreeCryptoUtil';
+import { NetworkMonitorUtil } from '../common/utils/NetworkMonitorUtil';
 import { NetworkUtil } from '../common/utils/NetworkUtil';
 import { StorageUtil } from '../common/utils/StorageUtil';
+import { UserMessageUtil } from '../common/utils/UserMessageUtil';
 import { GreeDeviceModel } from '../model/GreeDeviceModel';
 import {
   GreeBindOkPack,
@@ -58,6 +60,11 @@ interface ActiveCmdWaiter {
   timerId: number;
 }
 
+interface PendingStatusWaiter {
+  resolve: (ok: boolean) => void;
+  timerId: number;
+}
+
 export type DevicePoolChangeListener = () => void;
 
 /**
@@ -79,6 +86,8 @@ export class GreeLocalService {
   private cmdQueue: PendingCmdItem[] = [];
   private isProcessingCmdQueue: boolean = false;
   private activeWaiter: ActiveCmdWaiter | null = null;
+  private statusWaiters: Map<string, PendingStatusWaiter[]> = new Map<string, PendingStatusWaiter[]>();
+  private pollingPaused: boolean = false;
 
   private readonly onMessageBound = (info: socket.SocketMessageInfo): void => {
     this.handleUdpMessage(info).catch((err: Object) => {
@@ -238,13 +247,44 @@ export class GreeLocalService {
       clearInterval(this.pollTimerId);
     }
     this.pollTimerId = setInterval(() => {
+      if (this.pollingPaused || this.isDestroyed) {
+        return;
+      }
       this.pollAllDevices().catch((err: Object) => {
         hilog.warn(DOMAIN, TAG, 'pollAllDevices error: %{public}s', String(err));
       });
     }, POLL_INTERVAL_MS);
   }
 
+  pausePolling(): void {
+    this.pollingPaused = true;
+  }
+
+  resumePolling(): void {
+    this.pollingPaused = false;
+    if (!this.isDestroyed && this.pollTimerId === -1) {
+      this.startPollingTimer();
+    }
+  }
+
+  async resetSocket(): Promise<void> {
+    if (this.isDestroyed) {
+      return;
+    }
+    this.statusWaiters.forEach((list: PendingStatusWaiter[]) => {
+      for (let i: number = 0; i < list.length; i++) {
+        list[i].resolve(false);
+      }
+    });
+    this.statusWaiters.clear();
+    await this.closeSocketInternal();
+    await this.ensureSocketReady();
+  }
+
   async pollAllDevices(): Promise<void> {
+    if (this.pollingPaused || NetworkMonitorUtil.isCellularNetwork()) {
+      return;
+    }
     const now: number = Date.now();
     const targets: GreeDeviceModel[] = [];
     let changed: boolean = false;
@@ -318,7 +358,7 @@ export class GreeLocalService {
       return {
         device: null,
         responded: false,
-        message: '请输入合法的 IPv4 地址（例如 192.168.1.100）'
+        message: UserMessageUtil.ERR_INVALID_ADDRESS
       };
     }
 
@@ -349,7 +389,7 @@ export class GreeLocalService {
       return {
         device: resolvedDevice,
         responded: true,
-        message: `已发现并连接设备 ${resolvedDevice.name} (${cleanIp})`
+        message: `已添加 ${resolvedDevice.name}`
       };
     }
 
@@ -357,7 +397,7 @@ export class GreeLocalService {
     const manualMac: string = `manual_${cleanIp.replace(/\./g, '_')}`;
     const displayName: string = customName !== undefined && customName.trim().length > 0
       ? customName.trim()
-      : `手动空调 (${cleanIp})`;
+      : '手动空调';
     const placeholder: GreeDeviceModel = new GreeDeviceModel(manualMac, displayName);
     placeholder.ip = cleanIp;
     placeholder.port = GREE_UDP_PORT;
@@ -369,7 +409,7 @@ export class GreeLocalService {
     return {
       device: placeholder,
       responded: false,
-      message: '暂未收到该设备响应，已保存地址供稍后重试'
+      message: UserMessageUtil.ERR_DEVICE_OFFLINE
     };
   }
 
@@ -397,9 +437,13 @@ export class GreeLocalService {
     await this.sendRawUdp(JSON.stringify(outer), device.ip, device.port);
   }
 
-  async requestDeviceStatus(device: GreeDeviceModel): Promise<void> {
+  async requestDeviceStatus(device: GreeDeviceModel): Promise<boolean> {
     if (device.ip.length === 0 || device.key.length === 0) {
-      return;
+      return false;
+    }
+    const ready: boolean = await this.ensureSocketReady();
+    if (!ready) {
+      return false;
     }
     const statusReq: GreeStatusReqPack = {
       cols: GREE_STATUS_COLS,
@@ -408,7 +452,7 @@ export class GreeLocalService {
     };
     const encrypted: string = await GreeCryptoUtil.encryptPack(JSON.stringify(statusReq), device.key);
     if (encrypted.length === 0) {
-      return;
+      return false;
     }
     const outer: GreeOuterPack = {
       cid: GREE_APP_CID,
@@ -418,7 +462,84 @@ export class GreeLocalService {
       tcid: device.mac,
       uid: 0
     };
-    await this.sendRawUdp(JSON.stringify(outer), device.ip, device.port);
+    return await this.sendRawUdp(JSON.stringify(outer), device.ip, device.port);
+  }
+
+  async requestDeviceStatusAwait(device: GreeDeviceModel, timeoutMs: number = 900): Promise<boolean> {
+    if (device.ip.length === 0 || device.key.length === 0) {
+      return false;
+    }
+    const ready: boolean = await this.ensureSocketReady();
+    if (!ready) {
+      return false;
+    }
+    const macKey: string = device.mac.toLowerCase();
+    return await new Promise<boolean>((resolve: (ok: boolean) => void) => {
+      let settled: boolean = false;
+      const timerId: number = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.removeStatusWaiter(macKey, waiter);
+        resolve(false);
+      }, timeoutMs);
+
+      const waiter: PendingStatusWaiter = {
+        resolve: (ok: boolean): void => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timerId);
+          resolve(ok);
+        },
+        timerId: timerId
+      };
+
+      const existing: PendingStatusWaiter[] | undefined = this.statusWaiters.get(macKey);
+      if (existing !== undefined) {
+        existing.push(waiter);
+      } else {
+        this.statusWaiters.set(macKey, [waiter]);
+      }
+
+      this.requestDeviceStatus(device).then((sent: boolean) => {
+        if (!sent && !settled) {
+          this.removeStatusWaiter(macKey, waiter);
+          waiter.resolve(false);
+        }
+      }).catch(() => {
+        if (!settled) {
+          this.removeStatusWaiter(macKey, waiter);
+          waiter.resolve(false);
+        }
+      });
+    });
+  }
+
+  private removeStatusWaiter(macKey: string, target: PendingStatusWaiter): void {
+    const list: PendingStatusWaiter[] | undefined = this.statusWaiters.get(macKey);
+    if (list === undefined) {
+      return;
+    }
+    const filtered: PendingStatusWaiter[] = list.filter((w: PendingStatusWaiter) => w !== target);
+    if (filtered.length > 0) {
+      this.statusWaiters.set(macKey, filtered);
+    } else {
+      this.statusWaiters.delete(macKey);
+    }
+  }
+
+  private resolveStatusWaiters(macKey: string, ok: boolean): void {
+    const list: PendingStatusWaiter[] | undefined = this.statusWaiters.get(macKey);
+    if (list === undefined || list.length === 0) {
+      return;
+    }
+    this.statusWaiters.delete(macKey);
+    for (let i: number = 0; i < list.length; i++) {
+      list[i].resolve(ok);
+    }
   }
 
   /**
@@ -755,13 +876,15 @@ export class GreeLocalService {
     if (device === null) {
       return;
     }
-    if (Array.isArray(datPack.cols) && Array.isArray(datPack.dat)) {
+    if (!device.isWithinControlProtectionWindow(2000) &&
+      Array.isArray(datPack.cols) && Array.isArray(datPack.dat)) {
       device.applyStatusArrays(datPack.cols, datPack.dat);
     }
     device.ip = ip;
     device.lastSeenMs = Date.now();
     device.onlineChannel = GreeOnlineChannel.LAN;
     await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
+    this.resolveStatusWaiters(device.mac.toLowerCase(), true);
     this.notifyListeners();
   }
 
@@ -900,6 +1023,12 @@ export class GreeLocalService {
         pending.resolve(false);
       }
     }
+    this.statusWaiters.forEach((list: PendingStatusWaiter[]) => {
+      for (let i: number = 0; i < list.length; i++) {
+        list[i].resolve(false);
+      }
+    });
+    this.statusWaiters.clear();
     await this.closeSocketInternal();
     hilog.info(DOMAIN, TAG, 'GreeLocalService destroyed');
   }

@@ -6,6 +6,7 @@ import {
   GreeCountryItem,
   searchCountries
 } from '../common/constants/GreeCountryConfig';
+import { UserMessageUtil } from '../common/utils/UserMessageUtil';
 import { GreeCloudSyncResult } from '../model/GreeProtocolTypes';
 import { AcControlViewModel } from '../viewmodel/AcControlViewModel';
 
@@ -88,13 +89,15 @@ struct CloudLoginPage {
       this.passwordInput,
       this.vm.selectedCountryCode
     );
-    this.resultBanner = res.message;
+    this.resultBanner = res.success
+      ? ''
+      : UserMessageUtil.toUserMessage(res.message, UserMessageUtil.ERR_FALLBACK);
     this.resultIsError = !res.success;
     if (res.success) {
       try {
         this.getUIContext().getPromptAction().showToast({
-          message: res.message,
-          duration: 2000
+          message: '登录成功',
+          duration: 1800
         });
       } catch {
       }
@@ -118,7 +121,7 @@ struct CloudLoginPage {
     this.showAdvancedServer = false;
     try {
       this.getUIContext().getPromptAction().showToast({
-        message: this.customOverrideEnabled ? '已应用自定义服务器配置' : '已恢复默认服务器路由',
+        message: this.customOverrideEnabled ? '已保存自定义设置' : '已重置为默认设置',
         duration: 1800
       });
     } catch {
@@ -136,7 +139,7 @@ struct CloudLoginPage {
     this.showAdvancedServer = false;
     try {
       this.getUIContext().getPromptAction().showToast({
-        message: '已恢复默认服务器配置',
+        message: '已重置为默认设置',
         duration: 1800
       });
     } catch {
@@ -196,7 +199,7 @@ struct CloudLoginPage {
   countryPickerSheet() {
     Column({ space: 12 }) {
       Row({ space: 6 }) {
-        TextInput({ placeholder: '搜索国家/地区、拼音、英文或区号', text: this.countrySearchQuery })
+        TextInput({ placeholder: '搜索国家/地区、拼音或区号', text: this.countrySearchQuery })
           .layoutWeight(1)
           .height(44)
           .backgroundColor(Color.Transparent)
@@ -349,7 +352,7 @@ struct CloudLoginPage {
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#182431')
 
-              Text('同步您的家庭与空调设备，随时随地远程控制')
+              Text('同步您的家庭与空调设备，随时随地控制')
                 .fontSize(13)
                 .fontColor('#666666')
                 .textAlign(TextAlign.Center)
@@ -395,7 +398,9 @@ struct CloudLoginPage {
                     .enabled(!this.vm.isSyncingCloud)
                     .onClick(() => {
                       this.vm.syncCloudDevicesNow().then((res: GreeCloudSyncResult) => {
-                        this.resultBanner = res.message;
+                        this.resultBanner = res.success
+                          ? ''
+                          : UserMessageUtil.toUserMessage(res.message, UserMessageUtil.ERR_NETWORK_OFFLINE);
                         this.resultIsError = !res.success;
                         if (res.success) {
                           this.getUIContext().getRouter().back();
@@ -412,7 +417,7 @@ struct CloudLoginPage {
                     .fontWeight(FontWeight.Medium)
                     .onClick(() => {
                       this.vm.logoutCloud();
-                      this.resultBanner = '已退出当前云端账号';
+                      this.resultBanner = '已退出当前账号';
                       this.resultIsError = false;
                     })
                 }
@@ -541,7 +546,7 @@ struct CloudLoginPage {
             .borderRadius(20)
             .shadow({ radius: 18, color: '#0A000000', offsetX: 0, offsetY: 5 })
 
-            Text('同一账号在同一时间仅支持在单个设备端保持登录状态')
+            Text('同一账号同时仅支持在一台设备上保持在线')
               .fontSize(12)
               .fontColor('#999999')
               .textAlign(TextAlign.Center)
@@ -572,7 +577,7 @@ struct CloudLoginPage {
         Column() {
           Column({ space: 12 }) {
             Row() {
-              Text('高级服务器设置')
+              Text('自定义服务设置')
                 .fontSize(18)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#182431')
@@ -592,7 +597,7 @@ struct CloudLoginPage {
             .width('100%')
 
             Row() {
-              Text('启用自定义服务器地址')
+              Text('启用自定义服务地址')
                 .fontSize(14)
                 .fontColor('#182431')
                 .layoutWeight(1)
@@ -604,7 +609,7 @@ struct CloudLoginPage {
             }
             .width('100%')
 
-            TextInput({ placeholder: 'API 地址（如 https://hkgrih.gree.com）', text: this.customApiUrlInput })
+            TextInput({ placeholder: '服务地址（可选）', text: this.customApiUrlInput })
               .height(42)
               .borderRadius(10)
               .backgroundColor('#F1F3F5')
@@ -616,7 +621,7 @@ struct CloudLoginPage {
                 this.customApiUrlInput = val;
               })
 
-            TextInput({ placeholder: 'MQTT 域名（可选）', text: this.customMqttHostInput })
+            TextInput({ placeholder: '消息服务地址（可选）', text: this.customMqttHostInput })
               .height(42)
               .borderRadius(10)
               .backgroundColor('#F1F3F5')
@@ -628,7 +633,7 @@ struct CloudLoginPage {
                 this.customMqttHostInput = val;
               })
 
-            TextInput({ placeholder: 'MQTT 端口（默认 1984）', text: this.customMqttPortInput })
+            TextInput({ placeholder: '服务通道号（可选）', text: this.customMqttPortInput })
               .height(42)
               .borderRadius(10)
               .backgroundColor('#F1F3F5')
@@ -641,7 +646,7 @@ struct CloudLoginPage {
                 this.customMqttPortInput = val;
               })
 
-            TextInput({ placeholder: '自定义 AppId（可选）', text: this.customAppIdInput })
+            TextInput({ placeholder: '应用编号（可选）', text: this.customAppIdInput })
               .height(42)
               .borderRadius(10)
               .backgroundColor('#F1F3F5')
@@ -653,7 +658,7 @@ struct CloudLoginPage {
                 this.customAppIdInput = val;
               })
 
-            TextInput({ placeholder: '自定义 AppHash（可选）', text: this.customAppKeyInput })
+            TextInput({ placeholder: '应用校验码（可选）', text: this.customAppKeyInput })
               .height(42)
               .borderRadius(10)
               .backgroundColor('#F1F3F5')
@@ -666,7 +671,7 @@ struct CloudLoginPage {
               })
 
             Row({ space: 10 }) {
-              Button('恢复默认', { type: ButtonType.Capsule })
+              Button('重置为默认', { type: ButtonType.Capsule })
                 .layoutWeight(1)
                 .height(40)
                 .backgroundColor('#F1F3F5')
@@ -676,7 +681,7 @@ struct CloudLoginPage {
                   this.handleClearCustomOverride();
                 })
 
-              Button('应用', { type: ButtonType.Capsule })
+              Button('保存', { type: ButtonType.Capsule })
                 .layoutWeight(1)
                 .height(40)
                 .backgroundColor('#0A59F7')

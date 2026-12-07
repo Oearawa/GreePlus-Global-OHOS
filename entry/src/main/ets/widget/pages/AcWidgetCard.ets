@@ -7,9 +7,9 @@ struct AcWidgetCard {
   @LocalStorageProp('hasDevice') hasDevice: boolean = false;
   @LocalStorageProp('deviceCount') deviceCount: number = 0;
   @LocalStorageProp('mac') mac: string = '';
-  @LocalStorageProp('name') name: string = '格力空调';
+  @LocalStorageProp('name') name: string = '我的空调';
   @LocalStorageProp('isOn') isOn: boolean = false;
-  @LocalStorageProp('modeText') modeText: string = '未添加设备';
+  @LocalStorageProp('modeText') modeText: string = '暂无空调';
   @LocalStorageProp('fanText') fanText: string = '自动';
   @LocalStorageProp('swingOn') swingOn: boolean = false;
   @LocalStorageProp('swingText') swingText: string = '定格';
@@ -136,7 +136,7 @@ struct AcWidgetCard {
 
               Text(this.hasDevice
                 ? `${this.modeText} · 室温 ${this.indoorTempText}${this.unitSymbol}`
-                : '点击顶部名称打开应用')
+                : '打开应用添加设备')
                 .fontSize(11)
                 .fontColor('#666666')
                 .maxLines(1)
@@ -300,7 +300,7 @@ struct AcWidgetCard {
             }
             .alignItems(VerticalAlign.Top)
 
-            Text(this.hasDevice ? this.modeText : '未添加设备')
+            Text(this.hasDevice ? this.modeText : '暂无空调')
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.isOn ? this.primaryColor : '#666666')

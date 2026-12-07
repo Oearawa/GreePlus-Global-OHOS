@@ -22,6 +22,7 @@ import {
 } from '../common/constants/GreeCountryConfig';
 import { GreeCryptoUtil } from '../common/utils/GreeCryptoUtil';
 import { StorageUtil } from '../common/utils/StorageUtil';
+import { UserMessageUtil } from '../common/utils/UserMessageUtil';
 import { GreeDeviceModel } from '../model/GreeDeviceModel';
 import {
   GreeCloudApiHeaderDto,
@@ -224,10 +225,11 @@ export class GreeCloudService {
   ): Promise<HttpRawResponse> {
     const encryptedBody: string = await GreeCryptoUtil.encryptCloudRequestBody(bodyJson, GREE_CLOUD_API_AES_KEY);
     if (encryptedBody.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'postCloudEncrypted: request encryption failed for %{public}s', endpoint);
       return {
         statusCode: 0,
         body: '',
-        networkError: '请求数据加密失败'
+        networkError: UserMessageUtil.ERR_FALLBACK
       };
     }
 
@@ -276,7 +278,7 @@ export class GreeCloudService {
         return {
           statusCode: response.responseCode,
           body: decryptedJson.length > 0 ? decryptedJson : rawBody,
-          networkError: decryptedJson.length === 0 ? '响应 enRes 解密失败' : ''
+          networkError: decryptedJson.length === 0 ? UserMessageUtil.ERR_FALLBACK : ''
         };
       }
       return {
@@ -291,7 +293,7 @@ export class GreeCloudService {
       return {
         statusCode: 0,
         body: '',
-        networkError: formattedErr
+        networkError: UserMessageUtil.toUserMessage(formattedErr, UserMessageUtil.ERR_NETWORK_OFFLINE)
       };
     } finally {
       httpClient.destroy();
@@ -424,6 +426,7 @@ export class GreeCloudService {
     const stamp: string = apiHeader.t;
     const psw: string = await GreeCryptoUtil.computeLoginPasswordHash(password, stamp);
     if (psw.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'attemptLoginAtServer: triple MD5 computation failed');
       return {
         success: false,
         badCredentials: false,
@@ -431,7 +434,7 @@ export class GreeCloudService {
         token: '',
         mqttHost: '',
         mqttPort: 0,
-        errorMessage: '密码三重 MD5 摘要计算失败'
+        errorMessage: UserMessageUtil.ERR_FALLBACK
       };
     }
 
@@ -458,10 +461,14 @@ export class GreeCloudService {
         token: '',
         mqttHost: '',
         mqttPort: 0,
-        errorMessage: raw.networkError.length > 0 ? raw.networkError : '网络连接失败，请检查网络'
+        errorMessage: raw.networkError.length > 0
+          ? UserMessageUtil.toUserMessage(raw.networkError, UserMessageUtil.ERR_NETWORK_OFFLINE)
+          : UserMessageUtil.ERR_NETWORK_OFFLINE
       };
     }
     if (raw.statusCode < 200 || raw.statusCode >= 300) {
+      hilog.warn(DOMAIN, TAG, 'UserLoginV2 HTTP %{public}d (%{public}s): %{public}s',
+        raw.statusCode, baseUrl, raw.body);
       return {
         success: false,
         badCredentials: false,
@@ -469,7 +476,7 @@ export class GreeCloudService {
         token: '',
         mqttHost: '',
         mqttPort: 0,
-        errorMessage: `HTTP ${raw.statusCode} (${baseUrl}): ${raw.body}`
+        errorMessage: UserMessageUtil.ERR_NETWORK_OFFLINE
       };
     }
 
@@ -477,6 +484,7 @@ export class GreeCloudService {
     try {
       resp = JSON.parse(raw.body) as GreeDecryptedLoginRespDto;
     } catch {
+      hilog.warn(DOMAIN, TAG, 'UserLoginV2 JSON parse failed: %{public}s', raw.body);
       return {
         success: false,
         badCredentials: false,
@@ -484,7 +492,7 @@ export class GreeCloudService {
         token: '',
         mqttHost: '',
         mqttPort: 0,
-        errorMessage: `登录响应 JSON 解析失败: ${raw.body}`
+        errorMessage: UserMessageUtil.ERR_FALLBACK
       };
     }
 
@@ -496,7 +504,7 @@ export class GreeCloudService {
         token: '',
         mqttHost: '',
         mqttPort: 0,
-        errorMessage: '云端登录响应为空'
+        errorMessage: UserMessageUtil.ERR_FALLBACK
       };
     }
 
@@ -510,10 +518,11 @@ export class GreeCloudService {
         token: '',
         mqttHost: '',
         mqttPort: 0,
-        errorMessage: '账号或密码错误'
+        errorMessage: UserMessageUtil.ERR_BAD_CREDENTIALS
       };
     }
     if (rCode !== 200) {
+      hilog.warn(DOMAIN, TAG, 'UserLoginV2 failed on %{public}s r=%{public}d msg=%{public}s', baseUrl, rCode, msg);
       return {
         success: false,
         badCredentials: false,
@@ -521,7 +530,7 @@ export class GreeCloudService {
         token: '',
         mqttHost: '',
         mqttPort: 0,
-        errorMessage: msg.length > 0 ? `[${rCode}] ${msg}` : `登录失败 (r=${rCode})`
+        errorMessage: UserMessageUtil.toUserMessage(msg, UserMessageUtil.ERR_FALLBACK)
       };
     }
 
@@ -535,6 +544,7 @@ export class GreeCloudService {
     const uidStr: string = uidRaw !== undefined ? String(uidRaw) : '';
     const tokenStr: string = tokenRaw !== undefined ? String(tokenRaw) : '';
     if (uidStr.length === 0 || tokenStr.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'UserLoginV2 response missing uid or token');
       return {
         success: false,
         badCredentials: false,
@@ -542,7 +552,7 @@ export class GreeCloudService {
         token: '',
         mqttHost: '',
         mqttPort: 0,
-        errorMessage: '登录响应缺少 uid 或 token'
+        errorMessage: UserMessageUtil.ERR_FALLBACK
       };
     }
 
@@ -597,7 +607,7 @@ export class GreeCloudService {
       return {
         success: false,
         tokenExpired: false,
-        message: '请输入海外 Gree+ 账号（邮箱或手机号）与密码',
+        message: '请输入账号与密码',
         syncedCount: 0,
         session: null
       };
@@ -684,8 +694,8 @@ export class GreeCloudService {
         success: false,
         tokenExpired: false,
         message: loginAttempt.badCredentials
-          ? '未找到该账号所属区域，请确认邮箱与密码'
-          : loginAttempt.errorMessage,
+          ? UserMessageUtil.ERR_ACCOUNT_REGION
+          : UserMessageUtil.toUserMessage(loginAttempt.errorMessage, UserMessageUtil.ERR_NETWORK_OFFLINE),
         syncedCount: 0,
         session: null
       };
@@ -738,8 +748,8 @@ export class GreeCloudService {
       success: syncRes.success,
       tokenExpired: syncRes.tokenExpired,
       message: syncRes.success
-        ? `已登录并同步 ${syncRes.syncedCount} 台设备`
-        : syncRes.message,
+        ? ''
+        : UserMessageUtil.toUserMessage(syncRes.message, UserMessageUtil.ERR_FALLBACK),
       syncedCount: syncRes.syncedCount,
       session: session
     };
@@ -846,10 +856,11 @@ export class GreeCloudService {
     }
 
     if (homes.length === 0 && session.homeId.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'GetUserAllHomes failed on %{public}s: no homes found', session.apiBaseUrl);
       return {
         success: false,
         tokenExpired: false,
-        message: `未能从 ${session.apiBaseUrl} 获取到家庭列表，请检查登录状态`,
+        message: UserMessageUtil.ERR_NETWORK_OFFLINE,
         syncedCount: 0,
         session: session
       };
@@ -977,24 +988,24 @@ export class GreeCloudService {
     }
 
     if (tokenExpired) {
+      hilog.warn(DOMAIN, TAG, 'syncDevicesForSession token expired on %{public}s: %{public}s',
+        session.apiBaseUrl, lastServerErr);
       return {
         success: false,
         tokenExpired: true,
-        message: lastServerErr.length > 0
-          ? `登录 Token 已过期: ${lastServerErr}`
-          : '云端登录 Token 已过期，请重新登录 Gree+ 账号',
+        message: UserMessageUtil.ERR_SESSION_EXPIRED,
         syncedCount: 0,
         session: session
       };
     }
 
     if (reachableHomes === 0 && collected.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'syncDevicesForSession unreachable on %{public}s: %{public}s',
+        session.apiBaseUrl, lastServerErr);
       return {
         success: false,
         tokenExpired: false,
-        message: lastServerErr.length > 0
-          ? lastServerErr
-          : `无法从 ${session.apiBaseUrl} 拉取设备列表，请检查网络或重新登录`,
+        message: UserMessageUtil.toUserMessage(lastServerErr, UserMessageUtil.ERR_NETWORK_OFFLINE),
         syncedCount: 0,
         session: session
       };
@@ -1012,7 +1023,7 @@ export class GreeCloudService {
     return {
       success: true,
       tokenExpired: false,
-      message: `已同步 ${mergedCount} 台设备`,
+      message: '',
       syncedCount: mergedCount,
       session: session
     };
@@ -1146,17 +1157,68 @@ export class GreeCloudService {
     return await this.dispatchCloudRequest(device, JSON.stringify(innerCmd), false);
   }
 
+  private isTransientSocketError(message: string): boolean {
+    const lower: string = message.toLowerCase();
+    return lower.includes('reset') ||
+      lower.includes('closed') ||
+      lower.includes('broken') ||
+      lower.includes('disconnect') ||
+      lower.includes('timeout') ||
+      lower.includes('eof') ||
+      lower.includes('socket') ||
+      lower.includes('超时') ||
+      lower.includes('断开') ||
+      lower.includes('无响应') ||
+      lower.includes('不可用') ||
+      lower.includes('重试') ||
+      lower.includes('网络') ||
+      lower.includes('重置') ||
+      lower.includes('失败');
+  }
+
+  private delayMs(ms: number): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      setTimeout(() => {
+        resolve();
+      }, ms);
+    });
+  }
+
   /**
-   * Queries current device status via Cloud MQTT (`:1984`) or `/App/QueryOnline` Gateway.
+   * Queries current device status via Cloud MQTT (`:1984`) or `/App/QueryOnline` Gateway,
+   * automatically performing 1 fast retry on transient socket reset/disconnect errors.
    */
-  async fetchRemoteDeviceStatus(device: GreeDeviceModel): Promise<GreeCloudControlResult> {
+  async fetchRemoteDeviceStatus(
+    device: GreeDeviceModel,
+    bypassProtection: boolean = false
+  ): Promise<GreeCloudControlResult> {
     const normalizedMac: string = GreeMqttTlsClient.normalizeMac(device.mac);
     const statusReq: GreeStatusReqPack = {
       cols: GREE_STATUS_COLS,
       mac: normalizedMac,
       t: 'status'
     };
-    return await this.dispatchCloudRequest(device, JSON.stringify(statusReq), true);
+    const innerJson: string = JSON.stringify(statusReq);
+    const firstRes: GreeCloudControlResult = await this.dispatchCloudRequest(
+      device,
+      innerJson,
+      true,
+      bypassProtection
+    );
+    if (firstRes.success || firstRes.tokenExpired || !this.isTransientSocketError(firstRes.message)) {
+      return firstRes;
+    }
+
+    hilog.warn(DOMAIN, TAG, 'Cloud status transient error for %{public}s (%{public}s), resetting and retrying once',
+      normalizedMac, firstRes.message);
+    this.gatewayCache.delete(normalizedMac);
+    if (device.parentMac.trim().length > 0) {
+      this.gatewayCache.delete(GreeMqttTlsClient.normalizeMac(device.parentMac));
+    }
+    await this.mqttClient.disconnect();
+    await this.delayMs(120);
+
+    return await this.dispatchCloudRequest(device, innerJson, true, bypassProtection);
   }
 
   /**
@@ -1197,14 +1259,15 @@ export class GreeCloudService {
   private async dispatchCloudRequest(
     device: GreeDeviceModel,
     innerPlainJson: string,
-    isStatusQuery: boolean
+    isStatusQuery: boolean,
+    bypassProtection: boolean = false
   ): Promise<GreeCloudControlResult> {
     const session: GreeCloudSessionInfo | null = await StorageUtil.getInstance().loadCloudSession();
     if (session === null || session.token.length === 0 || session.uid.length === 0) {
       return {
         success: false,
         tokenExpired: true,
-        message: '尚未登录 Gree+ 云端账号，无法执行远程控制'
+        message: '请先登录账号'
       };
     }
 
@@ -1217,8 +1280,8 @@ export class GreeCloudService {
       childMac, device.parentMac, device.ver, preferMqtt ? 'MQTT' : 'QueryOnlineGateway');
 
     const primaryRes: GreeCloudControlResult = preferMqtt
-      ? await this.sendEncryptedMqttRequest(device, session, innerPlainJson, isStatusQuery)
-      : await this.sendViaCloudGateway(device, session, innerPlainJson);
+      ? await this.sendEncryptedMqttRequest(device, session, innerPlainJson, isStatusQuery, bypassProtection)
+      : await this.sendViaCloudGateway(device, session, innerPlainJson, isStatusQuery, bypassProtection);
 
     if (primaryRes.success) {
       this.learnedTransportByMac.set(childMac, preferMqtt ? 'mqtt' : 'gateway');
@@ -1232,8 +1295,8 @@ export class GreeCloudService {
       preferMqtt ? 'MQTT' : 'Gateway', childMac, primaryRes.message);
 
     const secondaryRes: GreeCloudControlResult = preferMqtt
-      ? await this.sendViaCloudGateway(device, session, innerPlainJson)
-      : await this.sendEncryptedMqttRequest(device, session, innerPlainJson, isStatusQuery);
+      ? await this.sendViaCloudGateway(device, session, innerPlainJson, isStatusQuery, bypassProtection)
+      : await this.sendEncryptedMqttRequest(device, session, innerPlainJson, isStatusQuery, bypassProtection);
 
     if (secondaryRes.success) {
       this.learnedTransportByMac.set(childMac, preferMqtt ? 'gateway' : 'mqtt');
@@ -1246,7 +1309,7 @@ export class GreeCloudService {
     return {
       success: false,
       tokenExpired: false,
-      message: `${preferMqtt ? 'MQTT' : '网关'}: ${primaryRes.message} | ${preferMqtt ? '网关' : 'MQTT'}: ${secondaryRes.message}`
+      message: UserMessageUtil.ERR_TIMEOUT
     };
   }
 
@@ -1254,7 +1317,8 @@ export class GreeCloudService {
     device: GreeDeviceModel,
     session: GreeCloudSessionInfo,
     innerPlainJson: string,
-    isStatusQuery: boolean
+    isStatusQuery: boolean,
+    bypassProtection: boolean = false
   ): Promise<GreeCloudControlResult> {
     const deviceKey: string = device.key.length > 0 ? device.key : GREE_GENERIC_KEY;
     const customOverride: GreeCustomServerOverride | null = await StorageUtil.getInstance().loadCustomServerOverride();
@@ -1288,7 +1352,9 @@ export class GreeCloudService {
       };
     }
 
-    await this.applyDecryptedCloudPayload(device, reqRes.payloadJson);
+    if (!isStatusQuery || bypassProtection || !device.isWithinControlProtectionWindow(2000)) {
+      await this.applyDecryptedCloudPayload(device, reqRes.payloadJson);
+    }
     device.lastSeenMs = Date.now();
     device.onlineChannel = GreeOnlineChannel.CLOUD;
     await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
@@ -1300,7 +1366,7 @@ export class GreeCloudService {
     return {
       success: true,
       tokenExpired: false,
-      message: '云端 MQTT 指令执行成功'
+      message: '操作成功'
     };
   }
 
@@ -1393,7 +1459,9 @@ export class GreeCloudService {
   private async sendViaCloudGateway(
     device: GreeDeviceModel,
     session: GreeCloudSessionInfo,
-    innerPlainJson: string
+    innerPlainJson: string,
+    isStatusQuery: boolean = false,
+    bypassProtection: boolean = false
   ): Promise<GreeCloudControlResult> {
     const childMac: string = GreeMqttTlsClient.normalizeMac(device.mac);
     const parentMac: string = device.parentMac.trim().length > 0
@@ -1407,20 +1475,22 @@ export class GreeCloudService {
       gatewayMac = parentMac;
     }
     if (gateway === null) {
+      hilog.warn(DOMAIN, TAG, 'QueryOnline found no online gateway for %{public}s', childMac);
       return {
         success: false,
         tokenExpired: false,
-        message: `云端网关离线 (QueryOnline 未返回 ${childMac} 在线节点)`
+        message: UserMessageUtil.ERR_DEVICE_OFFLINE
       };
     }
 
     const deviceKey: string = device.key.length > 0 ? device.key : GREE_GENERIC_KEY;
     const encryptedPack: string = await GreeCryptoUtil.encryptPack(innerPlainJson, deviceKey);
     if (encryptedPack.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'Cloud gateway command encryptPack failed for %{public}s', childMac);
       return {
         success: false,
         tokenExpired: false,
-        message: '云端网关指令 AES-128-ECB 加密失败'
+        message: UserMessageUtil.ERR_FALLBACK
       };
     }
 
@@ -1447,56 +1517,64 @@ export class GreeCloudService {
       }
     } catch (dnsErr) {
       this.gatewayCache.delete(gatewayMac);
+      hilog.warn(DOMAIN, TAG, 'Cloud gateway DNS resolve failed (%{public}s): %{public}s',
+        gateway.host, String(dnsErr));
       return {
         success: false,
         tokenExpired: false,
-        message: `网关 DNS 解析失败 (${gateway.host}): ${String(dnsErr)}`
+        message: UserMessageUtil.ERR_NETWORK_OFFLINE
       };
     }
 
     const replyLine: string = await this.exchangeGatewayLine(gateway, resolvedIp, wireLine);
     if (replyLine.length === 0) {
       this.gatewayCache.delete(gatewayMac);
+      hilog.warn(DOMAIN, TAG, 'Cloud gateway %{public}s:%{public}d timed out', gateway.host, gateway.port);
       return {
         success: false,
         tokenExpired: false,
-        message: `云端网关 ${gateway.host}:${gateway.port} 无响应或超时`
+        message: UserMessageUtil.ERR_TIMEOUT
       };
     }
 
     try {
       const replyOuter: GreeMqttPackEnvelope = JSON.parse(replyLine) as GreeMqttPackEnvelope;
       if (replyOuter === null || typeof replyOuter.pack !== 'string' || replyOuter.pack.length === 0) {
+        hilog.warn(DOMAIN, TAG, 'Cloud gateway reply missing pack for %{public}s', childMac);
         return {
           success: false,
           tokenExpired: false,
-          message: '云端控制响应异常，请稍后重试'
+          message: UserMessageUtil.ERR_FALLBACK
         };
       }
       const decryptedReply: string = await GreeCryptoUtil.decryptPack(replyOuter.pack, deviceKey);
       if (decryptedReply.length === 0) {
+        hilog.warn(DOMAIN, TAG, 'Cloud gateway reply decryptPack failed for %{public}s', childMac);
         return {
           success: false,
           tokenExpired: false,
-          message: '云端控制响应异常，请稍后重试'
+          message: UserMessageUtil.ERR_FALLBACK
         };
       }
       hilog.info(DOMAIN, TAG, 'Decrypted CloudGateway reply (%{public}s): %{public}s',
         childMac, decryptedReply.slice(0, 600));
-      await this.applyDecryptedCloudPayload(device, decryptedReply);
+      if (!isStatusQuery || bypassProtection || !device.isWithinControlProtectionWindow(2000)) {
+        await this.applyDecryptedCloudPayload(device, decryptedReply);
+      }
       device.lastSeenMs = Date.now();
       device.onlineChannel = GreeOnlineChannel.CLOUD;
       await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
       return {
         success: true,
         tokenExpired: false,
-        message: '云端网关指令执行成功'
+        message: '操作成功'
       };
     } catch (parseErr) {
+      hilog.warn(DOMAIN, TAG, 'Cloud gateway reply parse failed: %{public}s', String(parseErr));
       return {
         success: false,
         tokenExpired: false,
-        message: `云端网关回包解析失败: ${String(parseErr)}`
+        message: UserMessageUtil.ERR_FALLBACK
       };
     }
   }
@@ -1645,7 +1723,9 @@ export class GreeCloudService {
     if (dev === null) {
       return;
     }
-    await this.applyDecryptedCloudPayload(dev, plainJson);
+    if (!dev.isWithinControlProtectionWindow(2000)) {
+      await this.applyDecryptedCloudPayload(dev, plainJson);
+    }
     dev.lastSeenMs = Date.now();
     if (dev.onlineChannel !== GreeOnlineChannel.LAN) {
       dev.onlineChannel = GreeOnlineChannel.CLOUD;
@@ -1683,6 +1763,11 @@ export class GreeCloudService {
 
   async disconnectMqtt(): Promise<void> {
     await this.mqttClient.disconnect();
+  }
+
+  async resetConnections(): Promise<void> {
+    this.gatewayCache.clear();
+    await this.mqttClient.forceResetConnection();
   }
 
   async logout(): Promise<void> {
