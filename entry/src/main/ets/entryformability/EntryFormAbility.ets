@@ -4,6 +4,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   GreeAcMode,
   GreeFanSpeed,
+  GreeOnlineChannel,
   GreePowerState,
   GreeSwingUpDown,
   GreeTempUnit,
@@ -13,6 +14,7 @@ import {
   MIN_TEMP_F
 } from '../common/constants/GreeConstants';
 import { AcCardBindingData, CardRefreshUtil } from '../common/utils/CardRefreshUtil';
+import { NetworkMonitorUtil } from '../common/utils/NetworkMonitorUtil';
 import { NetworkUtil, WifiSubnetInfo } from '../common/utils/NetworkUtil';
 import { StorageUtil } from '../common/utils/StorageUtil';
 import { celsiusToFahrenheit, fahrenheitToCelsius, GreeDeviceModel } from '../model/GreeDeviceModel';
@@ -165,16 +167,26 @@ export default class EntryFormAbility extends FormExtensionAbility {
   ): Promise<boolean> {
     let lanOk: boolean = false;
     try {
-      const wifiInfo: WifiSubnetInfo = NetworkUtil.getWifiSubnetInfo();
-      if (wifiInfo.localIp.length > 0 && model.ip.length > 0 && model.key.length > 0) {
-        await GreeLocalService.getInstance().init();
-        lanOk = await GreeLocalService.getInstance().sendCommand(model, cmd.opt, cmd.p);
+      const isCellular: boolean = NetworkMonitorUtil.isCellularNetwork();
+      const wifiInfo: WifiSubnetInfo = !isCellular
+        ? NetworkUtil.getWifiSubnetInfo()
+        : { localIp: '', netmask: '', subnetBroadcast: '' };
+      const isWifi: boolean = !isCellular && (NetworkMonitorUtil.isWifiNetwork() || wifiInfo.localIp.length > 0);
+      const sameSubnet: boolean = wifiInfo.localIp.length === 0 ||
+        NetworkUtil.isSameSubnet(wifiInfo.localIp, model.ip, wifiInfo.netmask);
+
+      if (isWifi && model.ip.length > 0 && model.key.length > 0 && sameSubnet) {
+        const socketReady: boolean = await GreeLocalService.getInstance().ensureUdpSocketForOneShot();
+        if (socketReady) {
+          lanOk = await GreeLocalService.getInstance().sendCommand(model, cmd.opt, cmd.p, 500, 0);
+        }
       }
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'LAN sendCommand error: %{public}s', String(err));
     }
 
     if (lanOk) {
+      model.onlineChannel = GreeOnlineChannel.LAN;
       return true;
     }
 
@@ -186,6 +198,9 @@ export default class EntryFormAbility extends FormExtensionAbility {
           cmd.opt,
           cmd.p
         );
+        if (cloudRes.success) {
+          model.onlineChannel = GreeOnlineChannel.CLOUD;
+        }
         return cloudRes.success;
       }
     } catch (err) {

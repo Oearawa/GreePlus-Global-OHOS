@@ -1,4 +1,5 @@
 import {
+  GreeAcMode,
   GreePowerState
 } from '../common/constants/GreeConstants';
 import {
@@ -8,16 +9,18 @@ import {
   getChannelDotColor,
   getChannelPillBg
 } from '../common/theme/AcThemeHelper';
+import { AppSurfacePalette, AppThemeManager } from '../common/theme/AppThemeManager';
+import { LiquidGlassHelper } from '../common/theme/LiquidGlassHelper';
 import { HapticUtil } from '../common/utils/HapticUtil';
 import {
-  formatFanSpeedLabel,
+  formatEffectiveFanLabel,
   formatModeLabel,
   GreeDeviceModel
 } from '../model/GreeDeviceModel';
 
 /**
- * HarmonyOS Design compliant home device card displaying clean device status,
- * context-aware mode accent colors, numeric temperature transition, and circular power toggle.
+ * Liquid Glass home device card (Light & Dark adaptive) displaying live telemetry,
+ * mode-tinted ambient glass highlights, and an interactive power toggle.
  */
 @ComponentV2
 export struct DeviceCard {
@@ -25,88 +28,101 @@ export struct DeviceCard {
   @Param onOpenControl: () => void = (): void => {};
   @Param onTogglePower: () => void = (): void => {};
 
+  private readonly themeMgr: AppThemeManager = AppThemeManager.getInstance();
   private readonly tempTransition: ContentTransition = new NumericTextTransition({
     flipDirection: FlipDirection.DOWN,
     enableBlur: false
   });
+
+  private getSurface(): AppSurfacePalette {
+    return this.themeMgr.getSurface();
+  }
 
   private buildTelemetrySubtitle(): string {
     const indoorText: string = `室温 ${this.device.getDisplayIndoorTemp()}${this.device.getTempUnitSymbol()}`;
     if (this.device.pow !== GreePowerState.ON) {
       return indoorText;
     }
-    return `${formatModeLabel(this.device.mod)} · ${formatFanSpeedLabel(this.device.wdSpd)} · ${indoorText}`;
+    return `${formatModeLabel(this.device.mod)} · ${formatEffectiveFanLabel(this.device)} · ${indoorText}`;
   }
 
   private getTheme(): AcModeThemePalette {
-    return getAcModeTheme(this.device.pow, this.device.mod);
+    return getAcModeTheme(this.device.pow, this.device.mod, this.themeMgr.isDark);
   }
 
   build() {
     Column({ space: 16 }) {
-      // Top Row: Mode Icon Badge + Device Name + Minimalist Online Dot Pill
+      // Top Row: Glass Mode Badge + Name + Minimalist Connection Pill
       Row({ space: 10 }) {
         Stack() {
           SymbolGlyph(this.getTheme().modeSymbol)
             .fontSize(20)
             .fontColor([this.getTheme().primaryColor])
         }
-        .width(40)
-        .height(40)
-        .borderRadius(12)
+        .width(42)
+        .height(42)
         .backgroundColor(this.getTheme().softBgColor)
+        .border({ width: 0.8, color: this.getSurface().pillBorder, radius: 14 })
+        .borderRadius(14)
         .alignContent(Alignment.Center)
 
         Text(this.device.name)
           .fontSize(17)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#182431')
+          .fontColor(this.getSurface().textPrimary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
 
         Row({ space: 5 }) {
           Circle({ width: 6, height: 6 })
-            .fill(getChannelDotColor(this.device.onlineChannel))
+            .fill(getChannelDotColor(this.device.onlineChannel, this.themeMgr.isDark))
           Text(formatShortChannelText(this.device.onlineChannel))
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#4E5969')
+            .fontColor(this.getSurface().channelPillText)
         }
         .padding({ left: 9, right: 9, top: 4, bottom: 4 })
         .borderRadius(999)
-        .backgroundColor(getChannelPillBg(this.device.onlineChannel))
+        .backgroundColor(getChannelPillBg(this.device.onlineChannel, this.themeMgr.isDark))
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      // Bottom Row: Temperature/State + Circular Independent Power Button
+      // Bottom Row: Temperature/State + Interactive Liquid Glass Power Toggle
       Row() {
         Column({ space: 4 }) {
           if (this.device.pow === GreePowerState.ON) {
-            Row({ space: 2 }) {
-              Text(`${this.device.getDisplayTargetTemp()}`)
-                .fontSize(34)
+            if (this.device.mod === GreeAcMode.FAN) {
+              Text('送风中')
+                .fontSize(26)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(this.getTheme().primaryColor)
-                .contentTransition(this.tempTransition)
-              Text(this.device.getTempUnitSymbol())
-                .fontSize(15)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.getTheme().primaryColor)
-                .margin({ top: 6 })
+            } else {
+              Row({ space: 2 }) {
+                Text(`${this.device.getDisplayTargetTemp()}`)
+                  .fontSize(36)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.getTheme().primaryColor)
+                  .contentTransition(this.tempTransition)
+                Text(this.device.getTempUnitSymbol())
+                  .fontSize(15)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.getTheme().primaryColor)
+                  .margin({ top: 7 })
+              }
+              .alignItems(VerticalAlign.Top)
             }
-            .alignItems(VerticalAlign.Top)
           } else {
             Text('已关机')
               .fontSize(22)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#8A94A6')
+              .fontColor(this.getSurface().textOffTitle)
           }
 
           Text(this.buildTelemetrySubtitle())
             .fontSize(12)
-            .fontColor('#6E7787')
+            .fontColor(this.getSurface().textSecondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
@@ -116,14 +132,21 @@ export struct DeviceCard {
         Button({ type: ButtonType.Circle, stateEffect: true }) {
           SymbolGlyph($r('sys.symbol.power'))
             .fontSize(20)
-            .fontColor([this.device.pow === GreePowerState.ON ? '#FFFFFF' : '#5C6675'])
+            .fontColor([this.device.pow === GreePowerState.ON ? '#FFFFFF' : this.getSurface().textSecondary])
         }
-        .width(44)
-        .height(44)
-        .backgroundColor(this.device.pow === GreePowerState.ON ? this.getTheme().primaryColor : '#F1F3F5')
+        .width(46)
+        .height(46)
+        .backgroundColor(this.device.pow === GreePowerState.ON
+          ? this.getTheme().primaryColor : this.getSurface().powerOffCardBtnBg)
+        .border({
+          width: 1,
+          color: this.device.pow === GreePowerState.ON
+            ? '#59FFFFFF' : this.getSurface().powerOffCardBtnBorder,
+          radius: 23
+        })
         .shadow(this.device.pow === GreePowerState.ON
-          ? { radius: 10, color: '#260A59F7', offsetX: 0, offsetY: 4 }
-          : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 })
+          ? { radius: 14, color: '#330A6CFF', offsetX: 0, offsetY: 5 }
+          : { radius: 8, color: this.getSurface().navButtonShadow, offsetX: 0, offsetY: 3 })
         .onClick(() => {
           HapticUtil.tick();
           this.onTogglePower();
@@ -134,27 +157,20 @@ export struct DeviceCard {
     }
     .width('100%')
     .padding(18)
-    .backgroundColor('#FFFFFF')
-    .borderRadius(20)
+    .backgroundEffect(LiquidGlassHelper.cardBackdropEffect(this.getTheme().glassTintColor, this.themeMgr.isDark))
     .border({
-      width: 0.8,
-      color: this.device.pow === GreePowerState.ON ? this.getTheme().borderColor : '#ECEFF3'
+      width: 1,
+      color: this.device.pow === GreePowerState.ON
+        ? this.getSurface().cardBorderActive : this.getSurface().cardBorder,
+      radius: 26
     })
+    .borderRadius(26)
     .shadow({
-      radius: 14,
-      color: '#0D000000',
+      radius: 22,
+      color: this.getSurface().cardShadow,
       offsetX: 0,
-      offsetY: 4
+      offsetY: 8
     })
-    .stateStyles({
-      normal: {
-        .scale({ x: 1, y: 1 })
-      },
-      pressed: {
-        .scale({ x: 0.98, y: 0.98 })
-      }
-    })
-    .animation({ duration: 180, curve: Curve.EaseOut })
     .onClick(() => {
       this.onOpenControl();
     })

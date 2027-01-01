@@ -1,19 +1,30 @@
 import { connection } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { NetworkUtil } from './NetworkUtil';
 
 const DOMAIN: number = 0x4752;
 const TAG: string = 'NetworkMonitorUtil';
-const NETWORK_CHANGE_DEBOUNCE_MS: number = 1500;
+const NETWORK_CHANGE_DEBOUNCE_MS: number = 400;
 
 /**
- * Monitors active default network bearer type (Wi-Fi vs Cellular) and coalesces
- * network transition events with a 1500ms debounce window.
+ * Monitors active default network bearer type (Wi-Fi vs Cellular vs Offline),
+ * builds fine-grained network fingerprints (including netId and Wi-Fi subnet),
+ * and coalesces transition events with a 400ms debounce window.
  */
 export class NetworkMonitorUtil {
   private static netConnection: connection.NetConnection | null = null;
   private static debounceTimerId: number = -1;
   private static listenerStartedAt: number = 0;
-  private static lastBearerSignature: string = '';
+  private static lastDispatchedFingerprint: string = '';
+
+  static isNetworkAvailable(): boolean {
+    try {
+      const netHandle: connection.NetHandle = connection.getDefaultNetSync();
+      return netHandle.netId > 0;
+    } catch {
+      return false;
+    }
+  }
 
   static isWifiNetwork(): boolean {
     try {
@@ -61,47 +72,79 @@ export class NetworkMonitorUtil {
     }
   }
 
-  private static getCurrentBearerSignature(): string {
-    if (NetworkMonitorUtil.isWifiNetwork()) {
-      return 'wifi';
+  static getNetworkFingerprint(): string {
+    try {
+      const netHandle: connection.NetHandle = connection.getDefaultNetSync();
+      if (netHandle.netId <= 0) {
+        return 'none';
+      }
+      const caps: connection.NetCapabilities = connection.getNetCapabilitiesSync(netHandle);
+      let hasWifi: boolean = false;
+      let hasCellular: boolean = false;
+      if (caps !== undefined && caps !== null && Array.isArray(caps.bearerTypes)) {
+        for (let i: number = 0; i < caps.bearerTypes.length; i++) {
+          if (caps.bearerTypes[i] === connection.NetBearType.BEARER_WIFI) {
+            hasWifi = true;
+          } else if (caps.bearerTypes[i] === connection.NetBearType.BEARER_CELLULAR) {
+            hasCellular = true;
+          }
+        }
+      }
+      if (hasWifi) {
+        const lanKey: string = NetworkUtil.getLanNetworkKey();
+        return `wifi:${netHandle.netId}:${lanKey}`;
+      }
+      if (hasCellular) {
+        return `cellular:${netHandle.netId}`;
+      }
+      return `other:${netHandle.netId}`;
+    } catch {
+      return 'none';
     }
-    if (NetworkMonitorUtil.isCellularNetwork()) {
-      return 'cellular';
-    }
-    return 'unknown';
   }
 
-  static startListening(onNetworkChanged: () => void): void {
+  static startListening(onNetworkChanged: (fingerprint: string) => void): void {
     NetworkMonitorUtil.stopListening();
     try {
       const netCon: connection.NetConnection = connection.createNetConnection();
       NetworkMonitorUtil.netConnection = netCon;
       NetworkMonitorUtil.listenerStartedAt = Date.now();
-      NetworkMonitorUtil.lastBearerSignature = NetworkMonitorUtil.getCurrentBearerSignature();
+      NetworkMonitorUtil.lastDispatchedFingerprint = NetworkMonitorUtil.getNetworkFingerprint();
 
-      const scheduleDebouncedRefresh = (): void => {
-        const nextSignature: string = NetworkMonitorUtil.getCurrentBearerSignature();
-        const withinInitialBurst: boolean = Date.now() - NetworkMonitorUtil.listenerStartedAt < 800;
-        if (withinInitialBurst && nextSignature === NetworkMonitorUtil.lastBearerSignature) {
-          return;
-        }
-        NetworkMonitorUtil.lastBearerSignature = nextSignature;
-
+      const scheduleDebouncedRefresh = (forceNotify: boolean): void => {
         if (NetworkMonitorUtil.debounceTimerId !== -1) {
           clearTimeout(NetworkMonitorUtil.debounceTimerId);
         }
         NetworkMonitorUtil.debounceTimerId = setTimeout(() => {
           NetworkMonitorUtil.debounceTimerId = -1;
-          onNetworkChanged();
+          const nextFp: string = NetworkMonitorUtil.getNetworkFingerprint();
+          const withinInitialBurst: boolean = Date.now() - NetworkMonitorUtil.listenerStartedAt < 800;
+          if (!forceNotify && nextFp === NetworkMonitorUtil.lastDispatchedFingerprint) {
+            return;
+          }
+          if (withinInitialBurst && nextFp === NetworkMonitorUtil.lastDispatchedFingerprint) {
+            return;
+          }
+          NetworkMonitorUtil.lastDispatchedFingerprint = nextFp;
+          hilog.info(DOMAIN, TAG, 'Network fingerprint changed -> %{public}s', nextFp);
+          onNetworkChanged(nextFp);
         }, NETWORK_CHANGE_DEBOUNCE_MS);
       };
 
       netCon.on('netAvailable', () => {
-        scheduleDebouncedRefresh();
+        scheduleDebouncedRefresh(false);
       });
 
       netCon.on('netCapabilitiesChange', () => {
-        scheduleDebouncedRefresh();
+        scheduleDebouncedRefresh(false);
+      });
+
+      netCon.on('netLost', () => {
+        scheduleDebouncedRefresh(true);
+      });
+
+      netCon.on('netUnavailable', () => {
+        scheduleDebouncedRefresh(true);
       });
 
       netCon.register((err) => {

@@ -102,7 +102,7 @@ interface CachedGatewayEntry {
 type CloudTransportKind = 'mqtt' | 'gateway';
 
 const GATEWAY_CACHE_TTL_MS: number = 300000;
-const GATEWAY_IO_TIMEOUT_MS: number = 6000;
+const GATEWAY_IO_TIMEOUT_MS: number = 4500;
 
 /**
  * 1:1 port of the verified Overseas Gree+ Cloud REST API (`#G$&^jgfujy6ujxt` + `enRes`),
@@ -1273,18 +1273,28 @@ export class GreeCloudService {
 
     const childMac: string = GreeMqttTlsClient.normalizeMac(device.mac);
     const learned: CloudTransportKind | undefined = this.learnedTransportByMac.get(childMac);
-    const preferMqtt: boolean = learned !== undefined ? learned === 'mqtt' : this.usesMqttTransport(device.ver);
+    const persistedKind: CloudTransportKind | null =
+      device.preferredCloudTransport === 'mqtt' || device.preferredCloudTransport === 'gateway'
+        ? device.preferredCloudTransport as CloudTransportKind
+        : null;
+    const effectiveLearned: CloudTransportKind | undefined = learned !== undefined
+      ? learned
+      : (persistedKind !== null ? persistedKind : undefined);
+    const preferMqtt: boolean = effectiveLearned !== undefined
+      ? effectiveLearned === 'mqtt'
+      : this.usesMqttTransport(device.ver);
 
     hilog.info(DOMAIN, TAG,
       'Cloud dispatch mac=%{public}s pmac=%{public}s ver=%{public}s primary=%{public}s',
       childMac, device.parentMac, device.ver, preferMqtt ? 'MQTT' : 'QueryOnlineGateway');
 
+    const primaryKind: CloudTransportKind = preferMqtt ? 'mqtt' : 'gateway';
     const primaryRes: GreeCloudControlResult = preferMqtt
       ? await this.sendEncryptedMqttRequest(device, session, innerPlainJson, isStatusQuery, bypassProtection)
       : await this.sendViaCloudGateway(device, session, innerPlainJson, isStatusQuery, bypassProtection);
 
     if (primaryRes.success) {
-      this.learnedTransportByMac.set(childMac, preferMqtt ? 'mqtt' : 'gateway');
+      await this.recordLearnedTransport(device, childMac, primaryKind);
       return primaryRes;
     }
     if (primaryRes.tokenExpired) {
@@ -1294,12 +1304,13 @@ export class GreeCloudService {
     hilog.warn(DOMAIN, TAG, 'Primary cloud transport (%{public}s) failed for %{public}s: %{public}s; trying fallback',
       preferMqtt ? 'MQTT' : 'Gateway', childMac, primaryRes.message);
 
+    const secondaryKind: CloudTransportKind = preferMqtt ? 'gateway' : 'mqtt';
     const secondaryRes: GreeCloudControlResult = preferMqtt
       ? await this.sendViaCloudGateway(device, session, innerPlainJson, isStatusQuery, bypassProtection)
       : await this.sendEncryptedMqttRequest(device, session, innerPlainJson, isStatusQuery, bypassProtection);
 
     if (secondaryRes.success) {
-      this.learnedTransportByMac.set(childMac, preferMqtt ? 'gateway' : 'mqtt');
+      await this.recordLearnedTransport(device, childMac, secondaryKind);
       return secondaryRes;
     }
     if (secondaryRes.tokenExpired) {
@@ -1311,6 +1322,55 @@ export class GreeCloudService {
       tokenExpired: false,
       message: UserMessageUtil.ERR_TIMEOUT
     };
+  }
+
+  private async recordLearnedTransport(
+    device: GreeDeviceModel,
+    childMac: string,
+    kind: CloudTransportKind
+  ): Promise<void> {
+    this.learnedTransportByMac.set(childMac, kind);
+    if (device.preferredCloudTransport !== kind) {
+      device.preferredCloudTransport = kind;
+      await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
+    }
+  }
+
+  /**
+   * Silently pre-establishes the cloud MQTT connection when operating on Cellular
+   * or an external Wi-Fi network so the first control command executes without handshake lag.
+   */
+  async prewarmCloudConnection(devices: GreeDeviceModel[]): Promise<void> {
+    try {
+      const session: GreeCloudSessionInfo | null = await StorageUtil.getInstance().loadCloudSession();
+      if (session === null || session.token.length === 0 || session.uid.length === 0) {
+        return;
+      }
+      let targetDevice: GreeDeviceModel | null = null;
+      for (let i: number = 0; i < devices.length; i++) {
+        const dev: GreeDeviceModel = devices[i];
+        if (dev.mac.startsWith('manual_')) {
+          continue;
+        }
+        const prefersMqtt: boolean = dev.preferredCloudTransport === 'mqtt' ||
+          (dev.preferredCloudTransport.length === 0 && this.usesMqttTransport(dev.ver));
+        if (prefersMqtt) {
+          targetDevice = dev;
+          break;
+        }
+      }
+      if (targetDevice === null) {
+        return;
+      }
+      const customOverride: GreeCustomServerOverride | null = await StorageUtil.getInstance().loadCustomServerOverride();
+      const candidates: MqttCandidateEndpoint[] = this.buildMqttCandidates(targetDevice, session, customOverride);
+      if (candidates.length === 0) {
+        return;
+      }
+      await this.mqttClient.ensureConnectedWithCandidates(candidates, session.uid, session.token);
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'prewarmCloudConnection ignored: %{public}s', String(err));
+    }
   }
 
   private async sendEncryptedMqttRequest(
@@ -1355,7 +1415,9 @@ export class GreeCloudService {
     if (!isStatusQuery || bypassProtection || !device.isWithinControlProtectionWindow(2000)) {
       await this.applyDecryptedCloudPayload(device, reqRes.payloadJson);
     }
-    device.lastSeenMs = Date.now();
+    const nowMs: number = Date.now();
+    device.lastSeenMs = nowMs;
+    device.lastCloudSeenMs = nowMs;
     device.onlineChannel = GreeOnlineChannel.CLOUD;
     await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
 
@@ -1561,7 +1623,9 @@ export class GreeCloudService {
       if (!isStatusQuery || bypassProtection || !device.isWithinControlProtectionWindow(2000)) {
         await this.applyDecryptedCloudPayload(device, decryptedReply);
       }
-      device.lastSeenMs = Date.now();
+      const nowMs: number = Date.now();
+      device.lastSeenMs = nowMs;
+      device.lastCloudSeenMs = nowMs;
       device.onlineChannel = GreeOnlineChannel.CLOUD;
       await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
       return {
@@ -1644,7 +1708,7 @@ export class GreeCloudService {
               protocols: [socket.Protocol.TLSv12, socket.Protocol.TLSv13]
             },
             skipRemoteValidation: true,
-            timeout: 4500
+            timeout: 3000
           };
           await tlsSock.connect(tlsOpts);
           await tlsSock.send(wireBuffer);
@@ -1702,7 +1766,7 @@ export class GreeCloudService {
 
       const tcpOpts: socket.TCPConnectOptions = {
         address: { address: resolvedIp, port: gateway.port, family: 1 },
-        timeout: 4500
+        timeout: 3000
       };
       tcpSock.connect(tcpOpts).then(async () => {
         const sendOpts: socket.TCPSendOptions = { data: wireBuffer };
@@ -1726,7 +1790,9 @@ export class GreeCloudService {
     if (!dev.isWithinControlProtectionWindow(2000)) {
       await this.applyDecryptedCloudPayload(dev, plainJson);
     }
-    dev.lastSeenMs = Date.now();
+    const nowMs: number = Date.now();
+    dev.lastSeenMs = nowMs;
+    dev.lastCloudSeenMs = nowMs;
     if (dev.onlineChannel !== GreeOnlineChannel.LAN) {
       dev.onlineChannel = GreeOnlineChannel.CLOUD;
     }

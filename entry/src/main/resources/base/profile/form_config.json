@@ -6,6 +6,7 @@
       "description": "快捷查看室内温度、开关空调与调节温度",
       "src": "./ets/widget/pages/AcWidgetCard.ets",
       "uiSyntax": "arkts",
+      "colorMode": "auto",
       "window": {
         "designWidth": 720,
         "autoDesignWidth": true

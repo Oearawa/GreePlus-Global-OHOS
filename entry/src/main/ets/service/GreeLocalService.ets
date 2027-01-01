@@ -15,7 +15,7 @@ import {
 } from '../common/constants/GreeConstants';
 import { GreeCryptoUtil } from '../common/utils/GreeCryptoUtil';
 import { NetworkMonitorUtil } from '../common/utils/NetworkMonitorUtil';
-import { NetworkUtil } from '../common/utils/NetworkUtil';
+import { NetworkUtil, WifiSubnetInfo } from '../common/utils/NetworkUtil';
 import { StorageUtil } from '../common/utils/StorageUtil';
 import { UserMessageUtil } from '../common/utils/UserMessageUtil';
 import { GreeDeviceModel } from '../model/GreeDeviceModel';
@@ -50,6 +50,8 @@ interface PendingCmdItem {
   key: string;
   opt: string[];
   p: number[];
+  timeoutMs: number;
+  maxRetries: number;
   resolve: (ok: boolean) => void;
 }
 
@@ -66,6 +68,8 @@ interface PendingStatusWaiter {
 }
 
 export type DevicePoolChangeListener = () => void;
+export type LanConfirmedListener = (mac: string) => void;
+export type LanPollFilter = (mac: string) => boolean;
 
 /**
  * Manages the UDP port-7000 lifecycle, dual-broadcast LAN discovery, AES key binding,
@@ -82,11 +86,14 @@ export class GreeLocalService {
 
   private devicesByMac: Map<string, GreeDeviceModel> = new Map<string, GreeDeviceModel>();
   private listeners: DevicePoolChangeListener[] = [];
+  private lanConfirmedListener: LanConfirmedListener | null = null;
+  private lanPollFilter: LanPollFilter | null = null;
 
-  private cmdQueue: PendingCmdItem[] = [];
-  private isProcessingCmdQueue: boolean = false;
-  private activeWaiter: ActiveCmdWaiter | null = null;
+  private cmdQueueByMac: Map<string, PendingCmdItem[]> = new Map<string, PendingCmdItem[]>();
+  private processingMacs: Set<string> = new Set<string>();
+  private activeWaiterByMac: Map<string, ActiveCmdWaiter> = new Map<string, ActiveCmdWaiter>();
   private statusWaiters: Map<string, PendingStatusWaiter[]> = new Map<string, PendingStatusWaiter[]>();
+  private discoveredMacsDuringScan: Set<string> | null = null;
   private pollingPaused: boolean = false;
 
   private readonly onMessageBound = (info: socket.SocketMessageInfo): void => {
@@ -131,6 +138,20 @@ export class GreeLocalService {
     }
   }
 
+  setLanConfirmedListener(listener: LanConfirmedListener | null): void {
+    this.lanConfirmedListener = listener;
+  }
+
+  setLanPollFilter(filter: LanPollFilter | null): void {
+    this.lanPollFilter = filter;
+  }
+
+  private notifyLanConfirmed(mac: string): void {
+    if (this.lanConfirmedListener !== null && mac.length > 0) {
+      this.lanConfirmedListener(mac);
+    }
+  }
+
   private notifyListeners(): void {
     for (let i: number = 0; i < this.listeners.length; i++) {
       this.listeners[i]();
@@ -161,6 +182,15 @@ export class GreeLocalService {
     await this.loadPersistedDevices();
     await this.ensureSocketReady();
     this.startPollingTimer();
+  }
+
+  /**
+   * Lightweight socket initialization for one-shot senders (e.g. FormExtensionAbility)
+   * without starting the background polling timer or reloading the full device pool.
+   */
+  async ensureUdpSocketForOneShot(): Promise<boolean> {
+    this.isDestroyed = false;
+    return await this.ensureSocketReady();
   }
 
   private async loadPersistedDevices(): Promise<void> {
@@ -271,6 +301,11 @@ export class GreeLocalService {
     if (this.isDestroyed) {
       return;
     }
+    this.activeWaiterByMac.forEach((waiter: ActiveCmdWaiter) => {
+      clearTimeout(waiter.timerId);
+      waiter.resolve(false);
+    });
+    this.activeWaiterByMac.clear();
     this.statusWaiters.forEach((list: PendingStatusWaiter[]) => {
       for (let i: number = 0; i < list.length; i++) {
         list[i].resolve(false);
@@ -285,6 +320,10 @@ export class GreeLocalService {
     if (this.pollingPaused || NetworkMonitorUtil.isCellularNetwork()) {
       return;
     }
+    const wifiInfo: WifiSubnetInfo = NetworkUtil.getWifiSubnetInfo();
+    if (wifiInfo.localIp.length === 0) {
+      return;
+    }
     const now: number = Date.now();
     const targets: GreeDeviceModel[] = [];
     let changed: boolean = false;
@@ -293,14 +332,21 @@ export class GreeLocalService {
       if (dev.mac.startsWith('manual_')) {
         return;
       }
-      if (dev.onlineChannel === GreeOnlineChannel.LAN &&
-        dev.lastSeenMs > 0 &&
-        now - dev.lastSeenMs > DEVICE_OFFLINE_THRESHOLD_MS) {
-        dev.onlineChannel = dev.homeId.length > 0 ? GreeOnlineChannel.CLOUD : GreeOnlineChannel.OFFLINE;
-        changed = true;
+      const sameSubnet: boolean = dev.ip.length > 0 &&
+        NetworkUtil.isSameSubnet(wifiInfo.localIp, dev.ip, wifiInfo.netmask);
+
+      if (dev.onlineChannel === GreeOnlineChannel.LAN) {
+        const lanTimedOut: boolean = dev.lastLanSeenMs > 0 && now - dev.lastLanSeenMs > DEVICE_OFFLINE_THRESHOLD_MS;
+        if (!sameSubnet || lanTimedOut) {
+          dev.onlineChannel = dev.homeId.length > 0 ? GreeOnlineChannel.CLOUD : GreeOnlineChannel.OFFLINE;
+          changed = true;
+        }
       }
-      if (dev.ip.length > 0 && dev.key.length > 0 && dev.isBound) {
-        targets.push(dev);
+
+      if (sameSubnet && dev.key.length > 0 && dev.isBound) {
+        if (this.lanPollFilter === null || this.lanPollFilter(dev.mac)) {
+          targets.push(dev);
+        }
       }
     });
 
@@ -315,38 +361,62 @@ export class GreeLocalService {
 
   /**
    * Dual-broadcasts {"t":"scan"} to 255.255.255.255:7000 and the directed Wi-Fi subnet broadcast
-   * (e.g. 192.168.x.255:7000), plus unicasts to known device IPs.
+   * (e.g. 192.168.x.255:7000), plus unicasts to known same-subnet device IPs.
+   * Returns the MAC addresses of devices that actually replied within `waitWindowMs`.
    */
-  async scanLanDevices(): Promise<string[]> {
+  async scanLanDevices(waitWindowMs: number = 850): Promise<string[]> {
+    if (NetworkMonitorUtil.isCellularNetwork()) {
+      return [];
+    }
     const ready: boolean = await this.ensureSocketReady();
-    const targets: string[] = NetworkUtil.getDiscoveryBroadcastTargets();
     if (!ready) {
-      return targets;
+      return [];
     }
 
+    const targets: string[] = NetworkUtil.getDiscoveryBroadcastTargets();
+    const wifiInfo: WifiSubnetInfo = NetworkUtil.getWifiSubnetInfo();
     const scanPack: GreeScanPack = { t: 'scan' };
     const payload: string = JSON.stringify(scanPack);
 
-    // Also probe cached device IPs directly in case router blocks UDP broadcast
+    // Also probe cached same-subnet device IPs directly in case router blocks UDP broadcast
     const allTargets: string[] = [];
     for (let i: number = 0; i < targets.length; i++) {
       allTargets.push(targets[i]);
     }
     this.devicesByMac.forEach((dev: GreeDeviceModel) => {
-      if (dev.ip.length > 0 && !dev.mac.startsWith('manual_') && allTargets.indexOf(dev.ip) < 0) {
+      if (dev.ip.length > 0 &&
+        !dev.mac.startsWith('manual_') &&
+        (wifiInfo.localIp.length === 0 || NetworkUtil.isSameSubnet(wifiInfo.localIp, dev.ip, wifiInfo.netmask)) &&
+        allTargets.indexOf(dev.ip) < 0) {
         allTargets.push(dev.ip);
       }
     });
 
-    for (let round: number = 0; round < SCAN_RETRY_COUNT; round++) {
-      for (let i: number = 0; i < allTargets.length; i++) {
-        await this.sendRawUdp(payload, allTargets[i], GREE_UDP_PORT);
+    const foundSet: Set<string> = new Set<string>();
+    this.discoveredMacsDuringScan = foundSet;
+    try {
+      for (let round: number = 0; round < SCAN_RETRY_COUNT; round++) {
+        for (let i: number = 0; i < allTargets.length; i++) {
+          await this.sendRawUdp(payload, allTargets[i], GREE_UDP_PORT);
+        }
+        if (round + 1 < SCAN_RETRY_COUNT) {
+          await this.delayMs(200);
+        }
       }
-      if (round + 1 < SCAN_RETRY_COUNT) {
-        await this.delayMs(250);
+      if (waitWindowMs > 0) {
+        await this.delayMs(waitWindowMs);
+      }
+    } finally {
+      if (this.discoveredMacsDuringScan === foundSet) {
+        this.discoveredMacsDuringScan = null;
       }
     }
-    return targets;
+
+    const discovered: string[] = [];
+    foundSet.forEach((mac: string) => {
+      discovered.push(mac);
+    });
+    return discovered;
   }
 
   /**
@@ -543,13 +613,20 @@ export class GreeLocalService {
   }
 
   /**
-   * Queues a command (`t === "cmd"`, outer `i: 0`, encrypted with device-specific `key`)
+   * Queues a command per-device (`t === "cmd"`, outer `i: 0`, encrypted with device-specific `key`)
    * and waits for `t === "res"` acknowledgement with automatic retries on timeout.
    */
-  sendCommand(device: GreeDeviceModel, opt: string[], p: number[]): Promise<boolean> {
+  sendCommand(
+    device: GreeDeviceModel,
+    opt: string[],
+    p: number[],
+    timeoutMs: number = CMD_TIMEOUT_MS,
+    maxRetries: number = CMD_MAX_RETRIES
+  ): Promise<boolean> {
     if (device.ip.length === 0 || device.key.length === 0 || opt.length === 0 || opt.length !== p.length) {
       return Promise.resolve(false);
     }
+    const macKey: string = device.mac.toLowerCase();
     return new Promise<boolean>((resolve: (ok: boolean) => void) => {
       const item: PendingCmdItem = {
         mac: device.mac,
@@ -558,28 +635,43 @@ export class GreeLocalService {
         key: device.key,
         opt: opt,
         p: p,
+        timeoutMs: timeoutMs > 0 ? timeoutMs : CMD_TIMEOUT_MS,
+        maxRetries: maxRetries >= 0 ? maxRetries : CMD_MAX_RETRIES,
         resolve: resolve
       };
-      this.cmdQueue.push(item);
-      if (!this.isProcessingCmdQueue) {
-        this.processCommandQueue().catch((err: Object) => {
-          hilog.error(DOMAIN, TAG, 'processCommandQueue error: %{public}s', String(err));
+      const queue: PendingCmdItem[] | undefined = this.cmdQueueByMac.get(macKey);
+      if (queue !== undefined) {
+        queue.push(item);
+      } else {
+        this.cmdQueueByMac.set(macKey, [item]);
+      }
+      if (!this.processingMacs.has(macKey)) {
+        this.processDeviceCommandQueue(macKey).catch((err: Object) => {
+          hilog.error(DOMAIN, TAG, 'processDeviceCommandQueue error: %{public}s', String(err));
         });
       }
     });
   }
 
-  private async processCommandQueue(): Promise<void> {
-    this.isProcessingCmdQueue = true;
-    while (this.cmdQueue.length > 0 && !this.isDestroyed) {
-      const nextItem: PendingCmdItem | undefined = this.cmdQueue.shift();
-      if (nextItem === undefined) {
-        continue;
+  private async processDeviceCommandQueue(macKey: string): Promise<void> {
+    this.processingMacs.add(macKey);
+    try {
+      while (!this.isDestroyed) {
+        const queue: PendingCmdItem[] | undefined = this.cmdQueueByMac.get(macKey);
+        if (queue === undefined || queue.length === 0) {
+          this.cmdQueueByMac.delete(macKey);
+          break;
+        }
+        const nextItem: PendingCmdItem | undefined = queue.shift();
+        if (nextItem === undefined) {
+          continue;
+        }
+        const ok: boolean = await this.executeCommandWithRetry(nextItem);
+        nextItem.resolve(ok);
       }
-      const ok: boolean = await this.executeCommandWithRetry(nextItem);
-      nextItem.resolve(ok);
+    } finally {
+      this.processingMacs.delete(macKey);
     }
-    this.isProcessingCmdQueue = false;
   }
 
   private async executeCommandWithRetry(item: PendingCmdItem): Promise<boolean> {
@@ -609,12 +701,19 @@ export class GreeLocalService {
     const payload: string = JSON.stringify(outer);
     const optKey: string = item.opt.join(',');
 
-    for (let attempt: number = 0; attempt <= CMD_MAX_RETRIES; attempt++) {
-      const acked: boolean = await this.sendAndAwaitAck(item.mac, optKey, payload, item.ip, item.port);
+    for (let attempt: number = 0; attempt <= item.maxRetries; attempt++) {
+      const acked: boolean = await this.sendAndAwaitAck(
+        item.mac,
+        optKey,
+        payload,
+        item.ip,
+        item.port,
+        item.timeoutMs
+      );
       if (acked) {
         return true;
       }
-      if (attempt < CMD_MAX_RETRIES) {
+      if (attempt < item.maxRetries) {
         hilog.warn(DOMAIN, TAG, 'Command timeout for %{public}s [%{public}s], retrying (%{public}d)',
           item.mac, optKey, attempt + 1);
       }
@@ -627,39 +726,45 @@ export class GreeLocalService {
     optKey: string,
     payload: string,
     ip: string,
-    port: number
+    port: number,
+    timeoutMs: number
   ): Promise<boolean> {
+    const macKey: string = mac.toLowerCase();
     return new Promise<boolean>((resolve: (ok: boolean) => void) => {
-      if (this.activeWaiter !== null) {
-        clearTimeout(this.activeWaiter.timerId);
-        this.activeWaiter.resolve(false);
-        this.activeWaiter = null;
+      const prevWaiter: ActiveCmdWaiter | undefined = this.activeWaiterByMac.get(macKey);
+      if (prevWaiter !== undefined) {
+        clearTimeout(prevWaiter.timerId);
+        this.activeWaiterByMac.delete(macKey);
+        prevWaiter.resolve(false);
       }
 
       const timerId: number = setTimeout(() => {
-        if (this.activeWaiter !== null && this.activeWaiter.timerId === timerId) {
-          this.activeWaiter = null;
+        const current: ActiveCmdWaiter | undefined = this.activeWaiterByMac.get(macKey);
+        if (current !== undefined && current.timerId === timerId) {
+          this.activeWaiterByMac.delete(macKey);
           resolve(false);
         }
-      }, CMD_TIMEOUT_MS);
+      }, timeoutMs);
 
-      this.activeWaiter = {
-        mac: mac.toLowerCase(),
+      this.activeWaiterByMac.set(macKey, {
+        mac: macKey,
         optKey: optKey,
         resolve: resolve,
         timerId: timerId
-      };
+      });
 
       this.sendRawUdp(payload, ip, port).then((sent: boolean) => {
-        if (!sent && this.activeWaiter !== null && this.activeWaiter.timerId === timerId) {
+        const current: ActiveCmdWaiter | undefined = this.activeWaiterByMac.get(macKey);
+        if (!sent && current !== undefined && current.timerId === timerId) {
           clearTimeout(timerId);
-          this.activeWaiter = null;
+          this.activeWaiterByMac.delete(macKey);
           resolve(false);
         }
       }).catch(() => {
-        if (this.activeWaiter !== null && this.activeWaiter.timerId === timerId) {
+        const current: ActiveCmdWaiter | undefined = this.activeWaiterByMac.get(macKey);
+        if (current !== undefined && current.timerId === timerId) {
           clearTimeout(timerId);
-          this.activeWaiter = null;
+          this.activeWaiterByMac.delete(macKey);
           resolve(false);
         }
       });
@@ -828,13 +933,19 @@ export class GreeLocalService {
       device.name = devPack.name;
     }
 
+    const nowMs: number = Date.now();
     device.ip = ip;
     device.port = port;
     device.brand = devPack.brand !== undefined && devPack.brand.length > 0 ? devPack.brand : device.brand;
     device.model = devPack.model !== undefined && devPack.model.length > 0 ? devPack.model : device.model;
     device.ver = devPack.ver !== undefined && devPack.ver.length > 0 ? devPack.ver : device.ver;
-    device.lastSeenMs = Date.now();
+    device.lastSeenMs = nowMs;
+    device.lastLanSeenMs = nowMs;
     device.onlineChannel = GreeOnlineChannel.LAN;
+    if (this.discoveredMacsDuringScan !== null) {
+      this.discoveredMacsDuringScan.add(devPack.mac);
+    }
+    this.notifyLanConfirmed(device.mac);
 
     await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
     this.notifyListeners();
@@ -856,12 +967,15 @@ export class GreeLocalService {
       device = new GreeDeviceModel(bindPack.mac, `Gree ${bindPack.mac.slice(-4)}`);
       this.devicesByMac.set(macKey, device);
     }
+    const nowMs: number = Date.now();
     device.ip = ip;
     device.port = port;
     device.key = bindPack.key;
     device.isBound = true;
-    device.lastSeenMs = Date.now();
+    device.lastSeenMs = nowMs;
+    device.lastLanSeenMs = nowMs;
     device.onlineChannel = GreeOnlineChannel.LAN;
+    this.notifyLanConfirmed(device.mac);
 
     await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
     this.notifyListeners();
@@ -880,9 +994,12 @@ export class GreeLocalService {
       Array.isArray(datPack.cols) && Array.isArray(datPack.dat)) {
       device.applyStatusArrays(datPack.cols, datPack.dat);
     }
+    const nowMs: number = Date.now();
     device.ip = ip;
-    device.lastSeenMs = Date.now();
+    device.lastSeenMs = nowMs;
+    device.lastLanSeenMs = nowMs;
     device.onlineChannel = GreeOnlineChannel.LAN;
+    this.notifyLanConfirmed(device.mac);
     await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
     this.resolveStatusWaiters(device.mac.toLowerCase(), true);
     this.notifyListeners();
@@ -895,20 +1012,23 @@ export class GreeLocalService {
       if (Array.isArray(resPack.opt) && values.length > 0) {
         device.applyStatusArrays(resPack.opt, values);
       }
+      const nowMs: number = Date.now();
       device.ip = ip;
-      device.lastSeenMs = Date.now();
+      device.lastSeenMs = nowMs;
+      device.lastLanSeenMs = nowMs;
       device.onlineChannel = GreeOnlineChannel.LAN;
+      this.notifyLanConfirmed(device.mac);
       await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
       this.notifyListeners();
     }
 
-    if (this.activeWaiter !== null) {
-      const waiterMacMatches: boolean = device !== null
-        ? device.mac.toLowerCase() === this.activeWaiter.mac
-        : (tcid !== undefined && tcid.toLowerCase() === this.activeWaiter.mac);
-      if (waiterMacMatches) {
-        const waiter: ActiveCmdWaiter = this.activeWaiter;
-        this.activeWaiter = null;
+    const resolvedMacKey: string = device !== null
+      ? device.mac.toLowerCase()
+      : (tcid !== undefined ? tcid.toLowerCase() : '');
+    if (resolvedMacKey.length > 0) {
+      const waiter: ActiveCmdWaiter | undefined = this.activeWaiterByMac.get(resolvedMacKey);
+      if (waiter !== undefined) {
+        this.activeWaiterByMac.delete(resolvedMacKey);
         clearTimeout(waiter.timerId);
         waiter.resolve(true);
       }
@@ -981,8 +1101,10 @@ export class GreeLocalService {
     }
 
     this.notifyListeners();
-    // Immediately probe LAN to upgrade synced cloud devices into LAN direct mode if on same Wi-Fi
-    await this.scanLanDevices();
+    // Non-blocking LAN probe to upgrade synced cloud devices into LAN direct mode if on same Wi-Fi
+    if (!NetworkMonitorUtil.isCellularNetwork()) {
+      this.scanLanDevices(0).catch(() => {});
+    }
     return mergedCount;
   }
 
@@ -1012,17 +1134,21 @@ export class GreeLocalService {
       clearInterval(this.pollTimerId);
       this.pollTimerId = -1;
     }
-    if (this.activeWaiter !== null) {
-      clearTimeout(this.activeWaiter.timerId);
-      this.activeWaiter.resolve(false);
-      this.activeWaiter = null;
-    }
-    while (this.cmdQueue.length > 0) {
-      const pending: PendingCmdItem | undefined = this.cmdQueue.shift();
-      if (pending !== undefined) {
-        pending.resolve(false);
+    this.activeWaiterByMac.forEach((waiter: ActiveCmdWaiter) => {
+      clearTimeout(waiter.timerId);
+      waiter.resolve(false);
+    });
+    this.activeWaiterByMac.clear();
+    this.cmdQueueByMac.forEach((queue: PendingCmdItem[]) => {
+      while (queue.length > 0) {
+        const pending: PendingCmdItem | undefined = queue.shift();
+        if (pending !== undefined) {
+          pending.resolve(false);
+        }
       }
-    }
+    });
+    this.cmdQueueByMac.clear();
+    this.processingMacs.clear();
     this.statusWaiters.forEach((list: PendingStatusWaiter[]) => {
       for (let i: number = 0; i < list.length; i++) {
         list[i].resolve(false);

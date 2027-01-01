@@ -1,7 +1,8 @@
-import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { rpc } from '@kit.IPCKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { AppThemeManager } from '../common/theme/AppThemeManager';
 import { CardRefreshUtil } from '../common/utils/CardRefreshUtil';
 import { NetworkMonitorUtil } from '../common/utils/NetworkMonitorUtil';
 import { StorageUtil } from '../common/utils/StorageUtil';
@@ -209,14 +210,31 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private syncSystemBarColors(): void {
+    if (this.windowStageRef === null) {
+      return;
+    }
+    const isDark: boolean = AppThemeManager.getInstance().isDark;
+    const barContentColor: string = isDark ? '#F2F6FC' : '#182431';
+    try {
+      const mainWin: window.Window = this.windowStageRef.getMainWindowSync();
+      mainWin.setWindowSystemBarProperties({
+        statusBarContentColor: barContentColor,
+        navigationBarContentColor: barContentColor
+      }).catch(() => {});
+    } catch {
+    }
+  }
+
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     this.registerCardCallee();
 
     try {
-      this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
+      this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'setColorMode ignored: %{public}s', String(err));
     }
+    AppThemeManager.getInstance().updateFromColorMode(this.context.config.colorMode);
 
     this.captureRouteFromWant(want);
 
@@ -226,6 +244,13 @@ export default class EntryAbility extends UIAbility {
       hilog.error(DOMAIN, TAG, 'ViewModel init error: %{public}s', String(err));
     });
     hilog.info(DOMAIN, TAG, '%{public}s', 'EntryAbility onCreate');
+  }
+
+  onConfigurationUpdate(newConfig: Configuration): void {
+    if (newConfig.colorMode !== undefined) {
+      AppThemeManager.getInstance().updateFromColorMode(newConfig.colorMode);
+      this.syncSystemBarColors();
+    }
   }
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
@@ -263,14 +288,8 @@ export default class EntryAbility extends UIAbility {
         hilog.error(DOMAIN, TAG, 'loadContent failed: %{public}s', JSON.stringify(err));
         return;
       }
-      try {
-        const mainWin: window.Window = windowStage.getMainWindowSync();
-        mainWin.setWindowSystemBarProperties({
-          statusBarContentColor: '#182431',
-          navigationBarContentColor: '#182431'
-        }).catch(() => {});
-      } catch {
-      }
+      AppThemeManager.getInstance().updateFromColorMode(this.context.config.colorMode);
+      this.syncSystemBarColors();
       hilog.info(DOMAIN, TAG, '%{public}s', 'loadContent succeeded');
       this.navigateIfPending();
     });

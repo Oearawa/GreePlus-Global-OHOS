@@ -14,6 +14,8 @@ import {
   TEM_SEN_OFFSET
 } from '../common/constants/GreeConstants';
 import { DEFAULT_COUNTRY_CODE } from '../common/constants/GreeCountryConfig';
+import { NetworkMonitorUtil } from '../common/utils/NetworkMonitorUtil';
+import { NetworkUtil, WifiSubnetInfo } from '../common/utils/NetworkUtil';
 import { PersistedDeviceInfo } from './GreeProtocolTypes';
 
 export interface AcStateSnapshot {
@@ -83,10 +85,26 @@ export function formatFanSpeedLabel(wdSpd: number): string {
     case GreeFanSpeed.MEDIUM_HIGH:
       return '中高';
     case GreeFanSpeed.HIGH:
-      return '强风';
+      return '高风';
     default:
       return '自动';
   }
+}
+
+/**
+ * Returns the single unified effective wind label so Quiet / Turbo / Dry-lock / WdSpd never conflict.
+ */
+export function formatEffectiveFanLabel(device: GreeDeviceModel): string {
+  if (device.mod === GreeAcMode.DRY) {
+    return '除湿微风';
+  }
+  if (device.quiet > 0) {
+    return '静音';
+  }
+  if (device.tur === 1) {
+    return '强劲';
+  }
+  return formatFanSpeedLabel(device.wdSpd);
 }
 
 export function formatSwingLabel(swUpDn: number): string {
@@ -142,8 +160,11 @@ export class GreeDeviceModel {
   @Trace apiBaseUrl: string = '';
   @Trace mqttHost: string = '';
   @Trace mqttPort: number = 0;
+  @Trace preferredCloudTransport: string = '';
   @Trace onlineChannel: GreeOnlineChannel = GreeOnlineChannel.OFFLINE;
   @Trace lastSeenMs: number = 0;
+  lastLanSeenMs: number = 0;
+  lastCloudSeenMs: number = 0;
 
   @Trace pow: number = GreePowerState.OFF;
   @Trace mod: number = GreeAcMode.COOL;
@@ -163,8 +184,9 @@ export class GreeDeviceModel {
   @Trace health: number = 0;
   @Trace stHt: number = 0;
 
-  /** Memory-only timestamp of the latest user control action (for anti-bounce protection). */
+  /** Memory-only timestamp & sequence of the latest user control action (for anti-bounce protection). */
   lastControlAt: number = 0;
+  lastControlSeq: number = 0;
 
   constructor(mac: string, name?: string) {
     this.mac = mac;
@@ -198,7 +220,7 @@ export class GreeDeviceModel {
   }
 
   getCardDisplaySignature(): string {
-    return `${this.pow}|${this.setTem}|${this.indoorTemp}|${this.mod}|${this.wdSpd}|${this.swUpDn}|${this.temUn}|${this.name}`;
+    return `${this.pow}|${this.setTem}|${this.indoorTemp}|${this.mod}|${this.wdSpd}|${this.quiet}|${this.tur}|${this.swUpDn}|${this.temUn}|${this.name}`;
   }
 
   /**
@@ -322,6 +344,7 @@ export class GreeDeviceModel {
       apiBaseUrl: this.apiBaseUrl,
       mqttHost: this.mqttHost,
       mqttPort: this.mqttPort,
+      preferredCloudTransport: this.preferredCloudTransport,
       lastSeenMs: this.lastSeenMs,
       pow: this.pow,
       mod: this.mod,
@@ -359,6 +382,7 @@ export class GreeDeviceModel {
     dev.apiBaseUrl = info.apiBaseUrl !== undefined ? info.apiBaseUrl : '';
     dev.mqttHost = info.mqttHost !== undefined ? info.mqttHost : '';
     dev.mqttPort = info.mqttPort !== undefined ? info.mqttPort : 0;
+    dev.preferredCloudTransport = info.preferredCloudTransport !== undefined ? info.preferredCloudTransport : '';
     dev.lastSeenMs = info.lastSeenMs;
     dev.pow = info.pow;
     dev.mod = info.mod;
@@ -377,7 +401,17 @@ export class GreeDeviceModel {
     dev.blo = info.blo;
     dev.health = info.health;
     dev.stHt = info.stHt;
-    if (dev.key.length > 0 && dev.ip.length > 0) {
+    const isCellular: boolean = NetworkMonitorUtil.isCellularNetwork();
+    const wifiInfo: WifiSubnetInfo = !isCellular
+      ? NetworkUtil.getWifiSubnetInfo()
+      : { localIp: '', netmask: '', subnetBroadcast: '' };
+    const canStartAsLan: boolean = !isCellular &&
+      dev.key.length > 0 &&
+      dev.ip.length > 0 &&
+      wifiInfo.localIp.length > 0 &&
+      NetworkUtil.isSameSubnet(wifiInfo.localIp, dev.ip, wifiInfo.netmask);
+
+    if (canStartAsLan) {
       dev.onlineChannel = GreeOnlineChannel.LAN;
     } else if (dev.key.length > 0 && dev.homeId.length > 0) {
       dev.onlineChannel = GreeOnlineChannel.CLOUD;

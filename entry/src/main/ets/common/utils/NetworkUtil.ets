@@ -113,4 +113,39 @@ export class NetworkUtil {
     }
     return true;
   }
+
+  static ipv4ToInt(ip: string): number {
+    if (!NetworkUtil.isValidIpv4(ip)) {
+      return 0;
+    }
+    const parts: string[] = ip.trim().split('.');
+    const b1: number = Number(parts[0]) & 0xff;
+    const b2: number = Number(parts[1]) & 0xff;
+    const b3: number = Number(parts[2]) & 0xff;
+    const b4: number = Number(parts[3]) & 0xff;
+    return (((b1 << 24) | (b2 << 16) | (b3 << 8) | b4) >>> 0);
+  }
+
+  static isSameSubnet(ipA: string, ipB: string, netmask?: string): boolean {
+    const intA: number = NetworkUtil.ipv4ToInt(ipA);
+    const intB: number = NetworkUtil.ipv4ToInt(ipB);
+    if (intA === 0 || intB === 0) {
+      return false;
+    }
+    let maskInt: number = netmask !== undefined && netmask.trim().length > 0
+      ? NetworkUtil.ipv4ToInt(netmask)
+      : 0;
+    if (maskInt === 0 || maskInt === 0xffffffff) {
+      maskInt = 0xffffff00;
+    }
+    return ((intA & maskInt) >>> 0) === ((intB & maskInt) >>> 0);
+  }
+
+  static getLanNetworkKey(): string {
+    const info: WifiSubnetInfo = NetworkUtil.getWifiSubnetInfo();
+    if (info.localIp.length === 0) {
+      return '';
+    }
+    return `${info.localIp}/${info.netmask}`;
+  }
 }

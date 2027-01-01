@@ -23,8 +23,8 @@ export const MAX_TEMP_F: number = 86;
 export const POLL_INTERVAL_MS: number = 5000;
 export const DEVICE_OFFLINE_THRESHOLD_MS: number = 18000;
 export const TEMP_DEBOUNCE_MS: number = 300;
-export const CMD_TIMEOUT_MS: number = 1500;
-export const CMD_MAX_RETRIES: number = 2;
+export const CMD_TIMEOUT_MS: number = 450;
+export const CMD_MAX_RETRIES: number = 1;
 export const SCAN_RETRY_COUNT: number = 2;
 
 export const GREE_OVERSEAS_APP_ID: string = '4920681951525131286';

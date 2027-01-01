@@ -25,13 +25,13 @@ const DOMAIN: number = 0x4752;
 const TAG: string = 'GreeMqttTlsClient';
 const MQTT_KEEPALIVE_SEC: number = 60;
 const MQTT_PING_INTERVAL_MS: number = 30000;
-const DNS_TIMEOUT_MS: number = 2500;
-const TLS_HANDSHAKE_TIMEOUT_MS: number = 4000;
-const TCP_CONNECT_TIMEOUT_MS: number = 3500;
-const MQTT_CONNACK_TIMEOUT_MS: number = 3500;
-const PAHO_CONNECT_TIMEOUT_MS: number = 8500;
-const SUBACK_TIMEOUT_MS: number = 2500;
-const REQUEST_TIMEOUT_MS: number = 6000;
+const DNS_TIMEOUT_MS: number = 2000;
+const TLS_HANDSHAKE_TIMEOUT_MS: number = 2500;
+const TCP_CONNECT_TIMEOUT_MS: number = 2500;
+const MQTT_CONNACK_TIMEOUT_MS: number = 2500;
+const PAHO_CONNECT_TIMEOUT_MS: number = 4000;
+const SUBACK_TIMEOUT_MS: number = 2000;
+const REQUEST_TIMEOUT_MS: number = 4500;
 const POST_TLS_HANDSHAKE_DELAY_MS: number = 50;
 
 export interface MqttCandidateEndpoint {
@@ -94,6 +94,8 @@ export class GreeMqttTlsClient {
   private currentUseTls: boolean = true;
   private currentUid: string = '';
   private currentToken: string = '';
+  private lastGoodCandidateKey: string = '';
+  private lastGoodBackend: string = '';
   private nextPacketId: number = 1;
   private pingTimerId: number = -1;
 
@@ -261,42 +263,98 @@ export class GreeMqttTlsClient {
     return parts.join('|');
   }
 
+  private getCandidateKey(c: MqttCandidateEndpoint): string {
+    return `${c.useTls ? 'tls' : 'tcp'}://${c.host.trim().toLowerCase()}:${c.port}`;
+  }
+
+  private prioritizeCandidates(candidates: MqttCandidateEndpoint[]): MqttCandidateEndpoint[] {
+    if (this.lastGoodCandidateKey.length === 0 || candidates.length <= 1) {
+      return candidates;
+    }
+    const ordered: MqttCandidateEndpoint[] = [];
+    for (let i: number = 0; i < candidates.length; i++) {
+      if (this.getCandidateKey(candidates[i]) === this.lastGoodCandidateKey) {
+        ordered.push(candidates[i]);
+      }
+    }
+    for (let i: number = 0; i < candidates.length; i++) {
+      if (this.getCandidateKey(candidates[i]) !== this.lastGoodCandidateKey) {
+        ordered.push(candidates[i]);
+      }
+    }
+    return ordered;
+  }
+
   private async connectCandidatesSequential(
     candidates: MqttCandidateEndpoint[],
     uid: string,
     token: string
   ): Promise<MqttRequestResult> {
     const failureReasons: string[] = [];
+    const orderedCandidates: MqttCandidateEndpoint[] = this.prioritizeCandidates(candidates);
 
-    for (let i: number = 0; i < candidates.length; i++) {
-      const candidate: MqttCandidateEndpoint = candidates[i];
+    for (let i: number = 0; i < orderedCandidates.length; i++) {
+      const candidate: MqttCandidateEndpoint = orderedCandidates[i];
+      const candidateKey: string = this.getCandidateKey(candidate);
       const tagLabel: string = candidate.useTls ? 'TLS' : 'TCP';
-      hilog.info(DOMAIN, TAG, 'Attempting MQTT candidate [%{public}d/%{public}d]: %{public}s:%{public}d (%{public}s)',
-        i + 1, candidates.length, candidate.host, candidate.port, tagLabel);
+      const preferNativeFirst: boolean = this.lastGoodBackend === 'native' &&
+        (this.lastGoodCandidateKey.length === 0 || this.lastGoodCandidateKey === candidateKey);
 
-      // 1. Primary path: @ohos/mqtt (Paho C + OpenSSL)
-      const pahoRes: MqttRequestResult = await this.connectViaOhosMqtt(candidate, uid, token);
-      if (pahoRes.success) {
-        return pahoRes;
-      }
-      if (pahoRes.authFailed) {
-        return pahoRes;
-      }
-      hilog.warn(DOMAIN, TAG, '@ohos/mqtt failed for %{public}s:%{public}d: %{public}s; trying native Socket',
-        candidate.host, candidate.port, pahoRes.errorMessage);
+      hilog.info(DOMAIN, TAG,
+        'Attempting MQTT candidate [%{public}d/%{public}d]: %{public}s:%{public}d (%{public}s, first=%{public}s)',
+        i + 1, orderedCandidates.length, candidate.host, candidate.port, tagLabel,
+        preferNativeFirst ? 'native' : 'paho');
 
-      // 2. Fallback path: lifecycle-fixed native TLSSocket / TCPSocket
-      const nativeRes: MqttRequestResult = await this.attemptNativeSocketCandidate(candidate, uid, token);
-      if (nativeRes.success) {
-        return nativeRes;
-      }
-      if (nativeRes.authFailed) {
-        return nativeRes;
-      }
+      if (preferNativeFirst) {
+        const nativeRes: MqttRequestResult = await this.attemptNativeSocketCandidate(candidate, uid, token);
+        if (nativeRes.success) {
+          this.lastGoodCandidateKey = candidateKey;
+          this.lastGoodBackend = 'native';
+          return nativeRes;
+        }
+        if (nativeRes.authFailed) {
+          return nativeRes;
+        }
+        const pahoRes: MqttRequestResult = await this.connectViaOhosMqtt(candidate, uid, token);
+        if (pahoRes.success) {
+          this.lastGoodCandidateKey = candidateKey;
+          this.lastGoodBackend = 'paho';
+          return pahoRes;
+        }
+        if (pahoRes.authFailed) {
+          return pahoRes;
+        }
+        failureReasons.push(
+          `${candidate.host}:${candidate.port} (${tagLabel}) -> native: ${nativeRes.errorMessage}; @ohos/mqtt: ${pahoRes.errorMessage}`
+        );
+      } else {
+        // 1. Primary path: @ohos/mqtt (Paho C + OpenSSL)
+        const pahoRes: MqttRequestResult = await this.connectViaOhosMqtt(candidate, uid, token);
+        if (pahoRes.success) {
+          this.lastGoodCandidateKey = candidateKey;
+          this.lastGoodBackend = 'paho';
+          return pahoRes;
+        }
+        if (pahoRes.authFailed) {
+          return pahoRes;
+        }
+        hilog.warn(DOMAIN, TAG, '@ohos/mqtt failed for %{public}s:%{public}d: %{public}s; trying native Socket',
+          candidate.host, candidate.port, pahoRes.errorMessage);
 
-      failureReasons.push(
-        `${candidate.host}:${candidate.port} (${tagLabel}) -> @ohos/mqtt: ${pahoRes.errorMessage}; native: ${nativeRes.errorMessage}`
-      );
+        // 2. Fallback path: lifecycle-fixed native TLSSocket / TCPSocket
+        const nativeRes: MqttRequestResult = await this.attemptNativeSocketCandidate(candidate, uid, token);
+        if (nativeRes.success) {
+          this.lastGoodCandidateKey = candidateKey;
+          this.lastGoodBackend = 'native';
+          return nativeRes;
+        }
+        if (nativeRes.authFailed) {
+          return nativeRes;
+        }
+        failureReasons.push(
+          `${candidate.host}:${candidate.port} (${tagLabel}) -> @ohos/mqtt: ${pahoRes.errorMessage}; native: ${nativeRes.errorMessage}`
+        );
+      }
     }
 
     hilog.warn(DOMAIN, TAG, 'All MQTT candidates failed: %{public}s', failureReasons.join(' | '));
@@ -368,7 +426,7 @@ export class GreeMqttTlsClient {
       const connOpts: MqttConnectOptions = candidate.useTls
         ? {
             cleanSession: true,
-            connectTimeout: 8,
+            connectTimeout: 4,
             keepAliveInterval: MQTT_KEEPALIVE_SEC,
             MQTTVersion: 4,
             userName: uid,
@@ -381,7 +439,7 @@ export class GreeMqttTlsClient {
           }
         : {
             cleanSession: true,
-            connectTimeout: 8,
+            connectTimeout: 4,
             keepAliveInterval: MQTT_KEEPALIVE_SEC,
             MQTTVersion: 4,
             userName: uid,
@@ -1543,10 +1601,8 @@ export class GreeMqttTlsClient {
     // 2. Device MAC match on response/ or live dat/res push on status/
     if (kind === 'response' || (kind === 'status' && !retained && isDatOrRes)) {
       let matchedCid: string = '';
+      let fallbackCid: string = '';
       this.pendingRequests.forEach((req: PendingMqttRequest, cidKey: string) => {
-        if (matchedCid.length > 0) {
-          return;
-        }
         const macMatches: boolean =
           req.childMac === topicMac ||
           req.parentMac === topicMac ||
@@ -1554,16 +1610,25 @@ export class GreeMqttTlsClient {
           req.parentMac === normTcid ||
           req.childMac === normCid ||
           req.parentMac === normCid;
-        if (macMatches && (kind === 'response' || isDatOrRes)) {
+        if (!macMatches || !(kind === 'response' || isDatOrRes)) {
+          return;
+        }
+        const typeAligned: boolean = !isDatOrRes ||
+          (req.isStatusQuery && innerType === 'dat') ||
+          (!req.isStatusQuery && innerType === 'res');
+        if (typeAligned && matchedCid.length === 0) {
           matchedCid = cidKey;
+        } else if (fallbackCid.length === 0) {
+          fallbackCid = cidKey;
         }
       });
 
-      if (matchedCid.length > 0) {
-        const matchedPending: PendingMqttRequest | undefined = this.pendingRequests.get(matchedCid);
+      const resolvedCid: string = matchedCid.length > 0 ? matchedCid : fallbackCid;
+      if (resolvedCid.length > 0) {
+        const matchedPending: PendingMqttRequest | undefined = this.pendingRequests.get(resolvedCid);
         if (matchedPending !== undefined) {
           clearTimeout(matchedPending.timerId);
-          this.pendingRequests.delete(matchedCid);
+          this.pendingRequests.delete(resolvedCid);
           matchedPending.resolve({
             success: true,
             authFailed: false,

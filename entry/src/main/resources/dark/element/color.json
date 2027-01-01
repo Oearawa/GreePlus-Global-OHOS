@@ -1,0 +1,80 @@
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#0B111C"
+    },
+    {
+      "name": "gree_bg",
+      "value": "#0B111C"
+    },
+    {
+      "name": "gree_surface",
+      "value": "#162030"
+    },
+    {
+      "name": "gree_primary",
+      "value": "#3B9BFF"
+    },
+    {
+      "name": "gree_text_primary",
+      "value": "#F2F6FC"
+    },
+    {
+      "name": "gree_text_secondary",
+      "value": "#9AA8BC"
+    },
+    {
+      "name": "widget_bg_off",
+      "value": "#18202E"
+    },
+    {
+      "name": "widget_bg_cool",
+      "value": "#132238"
+    },
+    {
+      "name": "widget_bg_heat",
+      "value": "#2A1B14"
+    },
+    {
+      "name": "widget_bg_dry",
+      "value": "#1E1932"
+    },
+    {
+      "name": "widget_bg_fan",
+      "value": "#112622"
+    },
+    {
+      "name": "widget_bg_auto",
+      "value": "#142238"
+    },
+    {
+      "name": "widget_text_primary",
+      "value": "#F2F6FC"
+    },
+    {
+      "name": "widget_text_secondary",
+      "value": "#AAB8CC"
+    },
+    {
+      "name": "widget_text_muted",
+      "value": "#6F7E95"
+    },
+    {
+      "name": "widget_btn_bg",
+      "value": "#243146"
+    },
+    {
+      "name": "widget_power_off_bg",
+      "value": "#263348"
+    },
+    {
+      "name": "widget_switch_bg",
+      "value": "#243857"
+    },
+    {
+      "name": "widget_switch_text",
+      "value": "#60B2FF"
+    }
+  ]
+}

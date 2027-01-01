@@ -9,6 +9,7 @@ struct AcWidgetCard {
   @LocalStorageProp('mac') mac: string = '';
   @LocalStorageProp('name') name: string = '我的空调';
   @LocalStorageProp('isOn') isOn: boolean = false;
+  @LocalStorageProp('mode') mode: number = 1;
   @LocalStorageProp('modeText') modeText: string = '暂无空调';
   @LocalStorageProp('fanText') fanText: string = '自动';
   @LocalStorageProp('swingOn') swingOn: boolean = false;
@@ -16,16 +17,35 @@ struct AcWidgetCard {
   @LocalStorageProp('setTempText') setTempText: string = '--';
   @LocalStorageProp('indoorTempText') indoorTempText: string = '--';
   @LocalStorageProp('unitSymbol') unitSymbol: string = '°C';
-  @LocalStorageProp('primaryColor') primaryColor: string = '#0A59F7';
-  @LocalStorageProp('softBgColor') softBgColor: string = '#EDF4FF';
+  @LocalStorageProp('primaryColor') primaryColor: string = '#0A6CFF';
+  @LocalStorageProp('softBgColor') softBgColor: string = '#EAF4FF';
   @LocalStorageProp('dimension') dimension: number = 2;
+
+  private getCardBgResource(): Resource {
+    if (!this.isOn || !this.hasDevice) {
+      return $r('app.color.widget_bg_off');
+    }
+    switch (this.mode) {
+      case 4:
+        return $r('app.color.widget_bg_heat');
+      case 2:
+        return $r('app.color.widget_bg_dry');
+      case 3:
+        return $r('app.color.widget_bg_fan');
+      case 0:
+        return $r('app.color.widget_bg_auto');
+      case 1:
+      default:
+        return $r('app.color.widget_bg_cool');
+    }
+  }
 
   private triggerRouterToControl(): void {
     postCardAction(this, {
       action: 'router',
       abilityName: 'EntryAbility',
       params: {
-        targetPage: 'pages/DeviceControlPage',
+        targetPage: this.hasDevice && this.mac.length > 0 ? 'pages/DeviceControlPage' : 'pages/Index',
         mac: this.mac
       }
     });
@@ -43,7 +63,7 @@ struct AcWidgetCard {
   }
 
   @Builder
-  powerIcon(iconColor: string, size: number = 18) {
+  powerIcon(iconColor: ResourceColor, size: number = 18) {
     Stack({ alignContent: Alignment.Center }) {
       Circle({ width: size - 2, height: size - 2 })
         .fill(Color.Transparent)
@@ -59,319 +79,355 @@ struct AcWidgetCard {
   }
 
   build() {
-    Column() {
-      if (this.dimension === 3) {
-        // 2*4 宽幅卡片：3 层紧凑控制布局（外层容器不绑 onClick，避免抢占按钮事件）
-        Column({ space: 6 }) {
-          // 第一行：顶部标题区（点击跳详情页） + 切换设备按钮 + 圆形电源键
-          Row({ space: 6 }) {
-            Row({ space: 6 }) {
-              Circle({ width: 8, height: 8 })
-                .fill(this.isOn ? this.primaryColor : '#9AA3B2')
-              Text(this.name)
-                .fontSize(14)
-                .fontWeight(FontWeight.Bold)
-                .fontColor('#182431')
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-            }
-            .layoutWeight(1)
-            .height(34)
-            .alignItems(VerticalAlign.Center)
-            .onClick(() => {
-              this.triggerRouterToControl();
-            })
+    Stack() {
+      // Bottom full-card backdrop: catches taps on outer padding & empty background areas
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor(this.getCardBgResource())
+        .onClick(() => {
+          this.triggerRouterToControl();
+        })
 
-            if (this.deviceCount > 1) {
+      // Foreground controls: non-button info/spacer regions route to App; Buttons never have an onClick ancestor
+      Column() {
+        if (this.dimension === 3) {
+          // 2*4 宽幅卡片
+          Column({ space: 6 }) {
+            // 第一行：顶部标题区（点击跳详情页） + 切换设备按钮 + 圆形电源键
+            Row({ space: 6 }) {
+              Row({ space: 6 }) {
+                Circle({ width: 8, height: 8 })
+                  .fill(this.isOn ? this.primaryColor : $r('app.color.widget_text_muted'))
+                Text(this.name)
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor($r('app.color.widget_text_primary'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+              }
+              .layoutWeight(1)
+              .height(36)
+              .alignItems(VerticalAlign.Center)
+              .onClick(() => {
+                this.triggerRouterToControl();
+              })
+
+              if (this.deviceCount > 1) {
+                Button() {
+                  Text('⇄')
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.widget_switch_text'))
+                }
+                .type(ButtonType.Circle)
+                .width(34)
+                .height(34)
+                .backgroundColor($r('app.color.widget_switch_bg'))
+                .enabled(true)
+                .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
+                .onClick(() => {
+                  this.triggerMessageControl('next_device');
+                })
+              }
+
               Button() {
-                Text('⇄')
-                  .fontSize(13)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#0A59F7')
+                this.powerIcon(this.isOn ? '#FFFFFF' : $r('app.color.widget_text_primary'), 16)
               }
               .type(ButtonType.Circle)
-              .width(34)
-              .height(34)
-              .backgroundColor('#EBF3FF')
+              .width(36)
+              .height(36)
+              .backgroundColor(this.isOn ? this.primaryColor : $r('app.color.widget_power_off_bg'))
               .enabled(true)
               .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
               .onClick(() => {
-                this.triggerMessageControl('next_device');
+                this.triggerMessageControl('toggle_power');
               })
             }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
 
-            Button() {
-              this.powerIcon(this.isOn ? '#FFFFFF' : '#182431', 16)
+            // 第二行：左侧大温度与状态区（点击跳详情页）；右侧 36x36 - / + 圆形按钮
+            Row() {
+              Column({ space: 2 }) {
+                Row({ space: 2 }) {
+                  Text(this.hasDevice ? this.setTempText : '--')
+                    .fontSize(34)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.isOn ? $r('app.color.widget_text_primary') : $r('app.color.widget_text_muted'))
+                    .lineHeight(36)
+                  Text(this.unitSymbol)
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.isOn ? $r('app.color.widget_text_secondary') : $r('app.color.widget_text_muted'))
+                    .margin({ top: 4 })
+                }
+                .alignItems(VerticalAlign.Top)
+
+                Text(this.hasDevice
+                  ? `${this.modeText} · 室温 ${this.indoorTempText}${this.unitSymbol}`
+                  : '打开应用添加设备')
+                  .fontSize(11)
+                  .fontColor($r('app.color.widget_text_secondary'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .layoutWeight(1)
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+              .alignItems(HorizontalAlign.Start)
+              .onClick(() => {
+                this.triggerRouterToControl();
+              })
+
+              Row({ space: 10 }) {
+                Button() {
+                  Text('−')
+                    .fontSize(20)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.hasDevice && this.isOn
+                      ? $r('app.color.widget_text_primary') : $r('app.color.widget_text_muted'))
+                }
+                .type(ButtonType.Circle)
+                .width(36)
+                .height(36)
+                .backgroundColor($r('app.color.widget_btn_bg'))
+                .enabled(true)
+                .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
+                .onClick(() => {
+                  this.triggerMessageControl('temp_down');
+                })
+
+                Button() {
+                  Text('+')
+                    .fontSize(20)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.hasDevice && this.isOn
+                      ? $r('app.color.widget_text_primary') : $r('app.color.widget_text_muted'))
+                }
+                .type(ButtonType.Circle)
+                .width(36)
+                .height(36)
+                .backgroundColor($r('app.color.widget_btn_bg'))
+                .enabled(true)
+                .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
+                .onClick(() => {
+                  this.triggerMessageControl('temp_up');
+                })
+              }
             }
-            .type(ButtonType.Circle)
-            .width(36)
-            .height(36)
-            .backgroundColor(this.isOn ? this.primaryColor : '#F2F4F7')
-            .enabled(true)
-            .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
-            .onClick(() => {
-              this.triggerMessageControl('toggle_power');
-            })
+            .width('100%')
+            .layoutWeight(1)
+            .alignItems(VerticalAlign.Center)
+
+            // 第三行：模式 / 风速 / 上下摆风 3 枚并排快捷胶囊
+            Row({ space: 8 }) {
+              Button() {
+                Text(this.isOn ? `模式 · ${this.modeText}` : '模式')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.hasDevice && this.isOn
+                    ? $r('app.color.widget_text_primary') : $r('app.color.widget_text_muted'))
+                  .maxLines(1)
+              }
+              .type(ButtonType.Capsule)
+              .layoutWeight(1)
+              .height(34)
+              .backgroundColor($r('app.color.widget_btn_bg'))
+              .enabled(true)
+              .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
+              .onClick(() => {
+                this.triggerMessageControl('cycle_mode');
+              })
+
+              Button() {
+                Text(`风速 · ${this.fanText}`)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.hasDevice && this.isOn
+                    ? $r('app.color.widget_text_primary') : $r('app.color.widget_text_muted'))
+                  .maxLines(1)
+              }
+              .type(ButtonType.Capsule)
+              .layoutWeight(1)
+              .height(34)
+              .backgroundColor($r('app.color.widget_btn_bg'))
+              .enabled(true)
+              .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
+              .onClick(() => {
+                this.triggerMessageControl('cycle_fan');
+              })
+
+              Button() {
+                Text(`摆风 · ${this.swingText}`)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.hasDevice && this.isOn && this.swingOn
+                    ? '#FFFFFF' : $r('app.color.widget_text_secondary'))
+                  .maxLines(1)
+              }
+              .type(ButtonType.Capsule)
+              .layoutWeight(1)
+              .height(34)
+              .backgroundColor(this.hasDevice && this.isOn && this.swingOn
+                ? this.primaryColor : $r('app.color.widget_btn_bg'))
+              .enabled(true)
+              .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
+              .onClick(() => {
+                this.triggerMessageControl('toggle_swing');
+              })
+            }
+            .width('100%')
           }
           .width('100%')
-          .alignItems(VerticalAlign.Center)
+          .height('100%')
+          .justifyContent(FlexAlign.SpaceBetween)
+        } else {
+          // 2*2 小卡片：顶部标题、中间温控区与底部空白处点击跳详情页；底部独立 34x34 控制按钮
+          Column() {
+            Row({ space: 4 }) {
+              Row({ space: 5 }) {
+                Circle({ width: 7, height: 7 })
+                  .fill(this.isOn ? this.primaryColor : $r('app.color.widget_text_muted'))
+                Text(this.name)
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor($r('app.color.widget_text_primary'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+              }
+              .layoutWeight(1)
+              .height(34)
+              .alignItems(VerticalAlign.Center)
+              .onClick(() => {
+                this.triggerRouterToControl();
+              })
 
-          // 第二行：左侧大温度 + 状态副文案；右侧 36x36 - / + 圆形按钮
-          Row() {
+              if (this.deviceCount > 1) {
+                Button() {
+                  Text('⇄')
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.widget_switch_text'))
+                }
+                .type(ButtonType.Circle)
+                .width(34)
+                .height(34)
+                .backgroundColor($r('app.color.widget_switch_bg'))
+                .enabled(true)
+                .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
+                .onClick(() => {
+                  this.triggerMessageControl('next_device');
+                })
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            // 中部完整空白 + 温度信息区（整块点击跳详情页）
             Column({ space: 2 }) {
               Row({ space: 2 }) {
                 Text(this.hasDevice ? this.setTempText : '--')
-                  .fontSize(34)
+                  .fontSize(26)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor(this.isOn ? '#182431' : '#8A94A6')
-                  .lineHeight(36)
+                  .fontColor(this.isOn ? $r('app.color.widget_text_primary') : $r('app.color.widget_text_muted'))
+                  .lineHeight(28)
                 Text(this.unitSymbol)
-                  .fontSize(14)
+                  .fontSize(12)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(this.isOn ? '#555555' : '#9AA3B2')
-                  .margin({ top: 4 })
+                  .fontColor(this.isOn ? $r('app.color.widget_text_secondary') : $r('app.color.widget_text_muted'))
+                  .margin({ top: 3 })
               }
               .alignItems(VerticalAlign.Top)
 
-              Text(this.hasDevice
-                ? `${this.modeText} · 室温 ${this.indoorTempText}${this.unitSymbol}`
-                : '打开应用添加设备')
+              Text(this.hasDevice ? this.modeText : '暂无空调')
                 .fontSize(11)
-                .fontColor('#666666')
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.isOn ? this.primaryColor : $r('app.color.widget_text_secondary'))
                 .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
+            .width('100%')
             .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
             .alignItems(HorizontalAlign.Start)
-
-            Row({ space: 10 }) {
-              Button() {
-                Text('−')
-                  .fontSize(20)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.hasDevice && this.isOn ? '#182431' : '#999999')
-              }
-              .type(ButtonType.Circle)
-              .width(36)
-              .height(36)
-              .backgroundColor('#FFFFFF')
-              .enabled(true)
-              .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
-              .onClick(() => {
-                this.triggerMessageControl('temp_down');
-              })
-
-              Button() {
-                Text('+')
-                  .fontSize(20)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.hasDevice && this.isOn ? '#182431' : '#999999')
-              }
-              .type(ButtonType.Circle)
-              .width(36)
-              .height(36)
-              .backgroundColor('#FFFFFF')
-              .enabled(true)
-              .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
-              .onClick(() => {
-                this.triggerMessageControl('temp_up');
-              })
-            }
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          // 第三行：模式 / 风速 / 上下摆风 3 枚并排快捷胶囊
-          Row({ space: 8 }) {
-            Button() {
-              Text(this.isOn ? `模式 · ${this.modeText}` : '模式')
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.hasDevice && this.isOn ? '#182431' : '#8A94A6')
-                .maxLines(1)
-            }
-            .type(ButtonType.Capsule)
-            .layoutWeight(1)
-            .height(34)
-            .backgroundColor('#FFFFFF')
-            .enabled(true)
-            .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
-            .onClick(() => {
-              this.triggerMessageControl('cycle_mode');
-            })
-
-            Button() {
-              Text(`风速 · ${this.fanText}`)
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.hasDevice && this.isOn ? '#182431' : '#8A94A6')
-                .maxLines(1)
-            }
-            .type(ButtonType.Capsule)
-            .layoutWeight(1)
-            .height(34)
-            .backgroundColor('#FFFFFF')
-            .enabled(true)
-            .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
-            .onClick(() => {
-              this.triggerMessageControl('cycle_fan');
-            })
-
-            Button() {
-              Text(`摆风 · ${this.swingText}`)
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.hasDevice && this.isOn && this.swingOn ? '#FFFFFF' : '#555555')
-                .maxLines(1)
-            }
-            .type(ButtonType.Capsule)
-            .layoutWeight(1)
-            .height(34)
-            .backgroundColor(this.hasDevice && this.isOn && this.swingOn ? this.primaryColor : '#FFFFFF')
-            .enabled(true)
-            .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
-            .onClick(() => {
-              this.triggerMessageControl('toggle_swing');
-            })
-          }
-          .width('100%')
-        }
-        .width('100%')
-        .height('100%')
-        .justifyContent(FlexAlign.SpaceBetween)
-      } else {
-        // 2*2 小卡片：顶部标题区点击跳详情页，底部独立 34x34 控制按钮
-        Column() {
-          Row({ space: 4 }) {
-            Row({ space: 5 }) {
-              Circle({ width: 7, height: 7 })
-                .fill(this.isOn ? this.primaryColor : '#9AA3B2')
-              Text(this.name)
-                .fontSize(13)
-                .fontWeight(FontWeight.Bold)
-                .fontColor('#182431')
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-            }
-            .layoutWeight(1)
-            .height(34)
-            .alignItems(VerticalAlign.Center)
             .onClick(() => {
               this.triggerRouterToControl();
             })
 
-            if (this.deviceCount > 1) {
+            Row() {
               Button() {
-                Text('⇄')
-                  .fontSize(12)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#0A59F7')
+                this.powerIcon(this.isOn ? '#FFFFFF' : $r('app.color.widget_text_primary'), 15)
               }
               .type(ButtonType.Circle)
               .width(34)
               .height(34)
-              .backgroundColor('#EBF3FF')
+              .backgroundColor(this.isOn ? this.primaryColor : $r('app.color.widget_power_off_bg'))
               .enabled(true)
               .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
               .onClick(() => {
-                this.triggerMessageControl('next_device');
+                this.triggerMessageControl('toggle_power');
               })
-            }
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
 
-          Blank()
+              // 按钮之间的空白热区（点击跳详情页）
+              Row()
+                .layoutWeight(1)
+                .height(34)
+                .onClick(() => {
+                  this.triggerRouterToControl();
+                })
 
-          Column({ space: 2 }) {
-            Row({ space: 2 }) {
-              Text(this.hasDevice ? this.setTempText : '--')
-                .fontSize(26)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(this.isOn ? '#182431' : '#8A94A6')
-                .lineHeight(28)
-              Text(this.unitSymbol)
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.isOn ? '#555555' : '#9AA3B2')
-                .margin({ top: 3 })
-            }
-            .alignItems(VerticalAlign.Top)
+              Row({ space: 6 }) {
+                Button() {
+                  Text('−')
+                    .fontSize(17)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.hasDevice && this.isOn
+                      ? $r('app.color.widget_text_primary') : $r('app.color.widget_text_muted'))
+                }
+                .type(ButtonType.Circle)
+                .width(34)
+                .height(34)
+                .backgroundColor($r('app.color.widget_btn_bg'))
+                .enabled(true)
+                .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
+                .onClick(() => {
+                  this.triggerMessageControl('temp_down');
+                })
 
-            Text(this.hasDevice ? this.modeText : '暂无空调')
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.isOn ? this.primaryColor : '#666666')
-              .maxLines(1)
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-
-          Blank()
-
-          Row() {
-            Button() {
-              this.powerIcon(this.isOn ? '#FFFFFF' : '#182431', 15)
-            }
-            .type(ButtonType.Circle)
-            .width(34)
-            .height(34)
-            .backgroundColor(this.isOn ? this.primaryColor : '#F2F4F7')
-            .enabled(true)
-            .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
-            .onClick(() => {
-              this.triggerMessageControl('toggle_power');
-            })
-
-            Blank()
-
-            Row({ space: 6 }) {
-              Button() {
-                Text('−')
-                  .fontSize(17)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.hasDevice && this.isOn ? '#182431' : '#999999')
+                Button() {
+                  Text('+')
+                    .fontSize(17)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.hasDevice && this.isOn
+                      ? $r('app.color.widget_text_primary') : $r('app.color.widget_text_muted'))
+                }
+                .type(ButtonType.Circle)
+                .width(34)
+                .height(34)
+                .backgroundColor($r('app.color.widget_btn_bg'))
+                .enabled(true)
+                .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
+                .onClick(() => {
+                  this.triggerMessageControl('temp_up');
+                })
               }
-              .type(ButtonType.Circle)
-              .width(34)
-              .height(34)
-              .backgroundColor('#FFFFFF')
-              .enabled(true)
-              .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
-              .onClick(() => {
-                this.triggerMessageControl('temp_down');
-              })
-
-              Button() {
-                Text('+')
-                  .fontSize(17)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.hasDevice && this.isOn ? '#182431' : '#999999')
-              }
-              .type(ButtonType.Circle)
-              .width(34)
-              .height(34)
-              .backgroundColor('#FFFFFF')
-              .enabled(true)
-              .responseRegion({ x: 0, y: 0, width: '100%', height: '100%' })
-              .onClick(() => {
-                this.triggerMessageControl('temp_up');
-              })
             }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
           }
           .width('100%')
-          .alignItems(VerticalAlign.Center)
+          .height('100%')
         }
-        .width('100%')
-        .height('100%')
       }
+      .width('100%')
+      .height('100%')
+      .padding(12)
     }
     .width('100%')
     .height('100%')
-    .padding(12)
-    .backgroundColor(this.isOn ? this.softBgColor : '#FFFFFF')
     .borderRadius(20)
+    .clip(true)
   }
 }

@@ -93,6 +93,7 @@ export interface PersistedDeviceInfo {
   apiBaseUrl: string;
   mqttHost?: string;
   mqttPort?: number;
+  preferredCloudTransport?: string;
   lastSeenMs: number;
   pow: number;
   mod: number;

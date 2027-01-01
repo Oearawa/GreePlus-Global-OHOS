@@ -40,12 +40,23 @@ const TAG: string = 'AcControlViewModel';
 const REFRESH_THROTTLE_MS: number = 3500;
 const BACKGROUND_RECONNECT_THRESHOLD_MS: number = 30000;
 const POST_CMD_READBACK_DELAY_MS: number = 1800;
-const LAN_STATUS_QUERY_TIMEOUT_MS: number = 900;
+const LAN_STATUS_QUERY_TIMEOUT_MS: number = 650;
+const LAN_RACE_HEADSTART_MS: number = 350;
+const LAN_RACE_TOTAL_TIMEOUT_MS: number = 850;
+const LAN_UNREACHABLE_TTL_MS: number = 60000;
 
 interface SingleRefreshOutcome {
   success: boolean;
   tokenExpired: boolean;
   errorMessage: string;
+}
+
+type LanReachabilityStatus = 'reachable' | 'unreachable';
+
+interface LanReachabilityEntry {
+  status: LanReachabilityStatus;
+  fingerprint: string;
+  updatedAtMs: number;
 }
 
 /**
@@ -79,13 +90,100 @@ export class AcControlViewModel {
   private pendingTempSnapshot: AcStateSnapshot | null = null;
   private lastBackgroundTimestamp: number = 0;
   private lastRefreshTimestamp: number = 0;
+  private controlSeqCounter: number = 0;
   private refreshInFlightPromise: Promise<boolean> | null = null;
   private postCmdTimerByMac: Map<string, number> = new Map<string, number>();
+  private currentNetworkFingerprint: string = '';
+  private lanReachabilityByMac: Map<string, LanReachabilityEntry> = new Map<string, LanReachabilityEntry>();
 
   private readonly poolListener: DevicePoolChangeListener = (): void => {
     this.devices = GreeLocalService.getInstance().getDevicesSnapshot();
     this.refreshDesktopCards();
   };
+
+  private syncNetworkFingerprint(): string {
+    const fp: string = NetworkMonitorUtil.getNetworkFingerprint();
+    if (fp !== this.currentNetworkFingerprint) {
+      this.currentNetworkFingerprint = fp;
+      this.lanReachabilityByMac.clear();
+    }
+    return fp;
+  }
+
+  private getLanReachability(mac: string, fingerprint: string): 'unknown' | 'reachable' | 'unreachable' {
+    const key: string = mac.toLowerCase();
+    const entry: LanReachabilityEntry | undefined = this.lanReachabilityByMac.get(key);
+    if (entry === undefined || entry.fingerprint !== fingerprint) {
+      return 'unknown';
+    }
+    if (entry.status === 'unreachable' && Date.now() - entry.updatedAtMs > LAN_UNREACHABLE_TTL_MS) {
+      this.lanReachabilityByMac.delete(key);
+      return 'unknown';
+    }
+    return entry.status;
+  }
+
+  private markLanReachable(mac: string, fingerprint?: string): void {
+    const fp: string = fingerprint !== undefined && fingerprint.length > 0
+      ? fingerprint
+      : this.currentNetworkFingerprint;
+    if (fp.length === 0 || fp === 'none' || fp.startsWith('cellular:')) {
+      return;
+    }
+    this.lanReachabilityByMac.set(mac.toLowerCase(), {
+      status: 'reachable',
+      fingerprint: fp,
+      updatedAtMs: Date.now()
+    });
+  }
+
+  private markLanUnreachable(mac: string, fingerprint?: string): void {
+    const fp: string = fingerprint !== undefined && fingerprint.length > 0
+      ? fingerprint
+      : this.currentNetworkFingerprint;
+    if (fp.length === 0) {
+      return;
+    }
+    this.lanReachabilityByMac.set(mac.toLowerCase(), {
+      status: 'unreachable',
+      fingerprint: fp,
+      updatedAtMs: Date.now()
+    });
+  }
+
+  private canAttemptLan(
+    device: GreeDeviceModel,
+    wifiInfo: WifiSubnetInfo,
+    isWifi: boolean,
+    isCellular: boolean,
+    fingerprint: string
+  ): boolean {
+    if (isCellular || !isWifi || device.ip.length === 0 || device.key.length === 0) {
+      return false;
+    }
+    if (wifiInfo.localIp.length > 0 && !NetworkUtil.isSameSubnet(wifiInfo.localIp, device.ip, wifiInfo.netmask)) {
+      return false;
+    }
+    if (this.getLanReachability(device.mac, fingerprint) === 'unreachable') {
+      return false;
+    }
+    return true;
+  }
+
+  private hasAnySameSubnetDevice(wifiInfo: WifiSubnetInfo): boolean {
+    if (wifiInfo.localIp.length === 0) {
+      return false;
+    }
+    for (let i: number = 0; i < this.devices.length; i++) {
+      const dev: GreeDeviceModel = this.devices[i];
+      if (!dev.mac.startsWith('manual_') &&
+        dev.ip.length > 0 &&
+        NetworkUtil.isSameSubnet(wifiInfo.localIp, dev.ip, wifiInfo.netmask)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   private setTransientErrorBanner(msg: string): void {
     if (this.bannerTimerId >= 0) {
@@ -178,19 +276,39 @@ export class AcControlViewModel {
       this.selectedMac = await StorageUtil.getInstance().getLastSelectedMac();
 
       GreeLocalService.getInstance().addListener(this.poolListener);
+      GreeLocalService.getInstance().setLanConfirmedListener((mac: string) => {
+        this.markLanReachable(mac);
+      });
+      GreeLocalService.getInstance().setLanPollFilter((mac: string): boolean => {
+        return this.getLanReachability(mac, this.currentNetworkFingerprint) !== 'unreachable';
+      });
       await GreeLocalService.getInstance().init();
       this.devices = GreeLocalService.getInstance().getDevicesSnapshot();
+      this.currentNetworkFingerprint = NetworkMonitorUtil.getNetworkFingerprint();
       this.refreshNetworkInfo();
 
       await this.refreshCountryRoute(this.selectedCountryCode);
 
-      NetworkMonitorUtil.startListening(() => {
-        this.refreshAllDevicesStatus(false).catch(() => {});
+      NetworkMonitorUtil.startListening((newFp: string) => {
+        this.handleNetworkChanged(newFp).catch((err: Object) => {
+          hilog.warn(DOMAIN, TAG, 'handleNetworkChanged error: %{public}s', String(err));
+        });
       });
 
-      if (this.cloudSession !== null) {
-        GreeLocalService.getInstance().scanLanDevices().catch(() => {});
+      const isCellular: boolean = NetworkMonitorUtil.isCellularNetwork();
+      const wifiInfo: WifiSubnetInfo = !isCellular
+        ? NetworkUtil.getWifiSubnetInfo()
+        : { localIp: '', netmask: '', subnetBroadcast: '' };
+      if (isCellular) {
+        GreeLocalService.getInstance().pausePolling();
+      } else if (this.cloudSession !== null) {
+        GreeLocalService.getInstance().scanLanDevices(0).catch(() => {});
       }
+
+      if (this.cloudSession !== null && (isCellular || !this.hasAnySameSubnetDevice(wifiInfo))) {
+        GreeCloudService.getInstance().prewarmCloudConnection(this.devices).catch(() => {});
+      }
+
       this.initialized = true;
       this.refreshDesktopCards();
 
@@ -198,7 +316,8 @@ export class AcControlViewModel {
         this.refreshAllDevicesStatus(false).catch(() => {});
       }
 
-      hilog.info(DOMAIN, TAG, 'ViewModel initialized with %{public}d cached devices', this.devices.length);
+      hilog.info(DOMAIN, TAG, 'ViewModel initialized with %{public}d cached devices (net=%{public}s)',
+        this.devices.length, this.currentNetworkFingerprint);
     } finally {
       this.initPromise = null;
     }
@@ -358,14 +477,80 @@ export class AcControlViewModel {
     });
   }
 
+  private async handleNetworkChanged(newFingerprint: string): Promise<void> {
+    this.currentNetworkFingerprint = newFingerprint;
+    this.lanReachabilityByMac.clear();
+    this.lastRefreshTimestamp = 0;
+    this.refreshNetworkInfo();
+
+    hilog.info(DOMAIN, TAG, 'Handling network switch -> %{public}s', newFingerprint);
+
+    await Promise.allSettled([
+      GreeLocalService.getInstance().resetSocket(),
+      GreeCloudService.getInstance().resetConnections()
+    ]);
+
+    if (newFingerprint === 'none') {
+      GreeLocalService.getInstance().pausePolling();
+      return;
+    }
+
+    const isCellular: boolean = newFingerprint.startsWith('cellular:') || NetworkMonitorUtil.isCellularNetwork();
+    if (isCellular) {
+      GreeLocalService.getInstance().pausePolling();
+      for (let i: number = 0; i < this.devices.length; i++) {
+        const dev: GreeDeviceModel = this.devices[i];
+        if (dev.onlineChannel === GreeOnlineChannel.LAN && (dev.homeId.length > 0 || this.cloudSession !== null)) {
+          dev.onlineChannel = GreeOnlineChannel.CLOUD;
+        }
+      }
+      if (this.cloudSession !== null) {
+        GreeCloudService.getInstance().prewarmCloudConnection(this.devices).catch(() => {});
+      }
+    } else {
+      GreeLocalService.getInstance().resumePolling();
+      const wifiInfo: WifiSubnetInfo = NetworkUtil.getWifiSubnetInfo();
+      GreeLocalService.getInstance().scanLanDevices(0).catch(() => {});
+      if (this.cloudSession !== null && !this.hasAnySameSubnetDevice(wifiInfo)) {
+        GreeCloudService.getInstance().prewarmCloudConnection(this.devices).catch(() => {});
+      }
+    }
+
+    if (this.devices.length > 0) {
+      await this.refreshAllDevicesStatus(true);
+    }
+  }
+
   private async handleAppForegroundAsync(context: common.Context, elapsedMs: number): Promise<void> {
     await this.init(context);
-    GreeLocalService.getInstance().resumePolling();
+    const latestFp: string = NetworkMonitorUtil.getNetworkFingerprint();
+    const networkChangedInBg: boolean = this.currentNetworkFingerprint.length > 0 &&
+      latestFp !== this.currentNetworkFingerprint;
+
+    if (networkChangedInBg) {
+      hilog.info(DOMAIN, TAG, 'Network changed while in background (%{public}s -> %{public}s)',
+        this.currentNetworkFingerprint, latestFp);
+      await this.handleNetworkChanged(latestFp);
+      return;
+    }
+
+    if (!NetworkMonitorUtil.isCellularNetwork()) {
+      GreeLocalService.getInstance().resumePolling();
+    } else {
+      GreeLocalService.getInstance().pausePolling();
+    }
+
     if (elapsedMs > BACKGROUND_RECONNECT_THRESHOLD_MS) {
       hilog.info(DOMAIN, TAG, 'Returned from background after %{public}dms, resetting connections', elapsedMs);
       this.lastRefreshTimestamp = 0;
-      await GreeCloudService.getInstance().resetConnections();
-      await GreeLocalService.getInstance().resetSocket();
+      this.lanReachabilityByMac.clear();
+      await Promise.allSettled([
+        GreeCloudService.getInstance().resetConnections(),
+        GreeLocalService.getInstance().resetSocket()
+      ]);
+      if (!NetworkMonitorUtil.isCellularNetwork()) {
+        GreeLocalService.getInstance().scanLanDevices(0).catch(() => {});
+      }
     }
     await this.refreshAllDevicesStatus(false);
   }
@@ -394,6 +579,9 @@ export class AcControlViewModel {
   private async performRefreshAllDevices(force: boolean): Promise<boolean> {
     this.lastRefreshTimestamp = Date.now();
     this.refreshNetworkInfo();
+    if (force) {
+      this.lanReachabilityByMac.clear();
+    }
 
     const targets: GreeDeviceModel[] = [];
     for (let i: number = 0; i < this.devices.length; i++) {
@@ -437,6 +625,129 @@ export class AcControlViewModel {
     return false;
   }
 
+  private async raceLanAndCloudStatus(
+    device: GreeDeviceModel,
+    fingerprint: string,
+    bypassProtection: boolean
+  ): Promise<SingleRefreshOutcome> {
+    const lanPromise: Promise<boolean> = GreeLocalService.getInstance().requestDeviceStatusAwait(
+      device,
+      LAN_RACE_TOTAL_TIMEOUT_MS
+    );
+
+    const fastLanWon: boolean = await new Promise<boolean>((resolve: (ok: boolean) => void) => {
+      let settled: boolean = false;
+      const headstartTimer: number = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(false);
+        }
+      }, LAN_RACE_HEADSTART_MS);
+
+      lanPromise.then((ok: boolean) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(headstartTimer);
+          resolve(ok);
+        }
+      }).catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(headstartTimer);
+          resolve(false);
+        }
+      });
+    });
+
+    if (fastLanWon) {
+      this.markLanReachable(device.mac, fingerprint);
+      device.onlineChannel = GreeOnlineChannel.LAN;
+      return {
+        success: true,
+        tokenExpired: false,
+        errorMessage: ''
+      };
+    }
+
+    // LAN did not reply within 350ms head-start: fire Cloud in parallel while LAN finishes remaining window
+    const cloudPromise: Promise<GreeCloudControlResult> = GreeCloudService.getInstance().fetchRemoteDeviceStatus(
+      device,
+      bypassProtection
+    );
+
+    // Record LAN failure in circuit breaker if LAN eventually times out
+    lanPromise.then((ok: boolean) => {
+      if (ok) {
+        this.markLanReachable(device.mac, fingerprint);
+      } else {
+        this.markLanUnreachable(device.mac, fingerprint);
+      }
+    }).catch(() => {
+      this.markLanUnreachable(device.mac, fingerprint);
+    });
+
+    return await new Promise<SingleRefreshOutcome>((resolve: (res: SingleRefreshOutcome) => void) => {
+      let resolved: boolean = false;
+      let lanDone: boolean = false;
+      let cloudDone: boolean = false;
+      let lastCloudRes: GreeCloudControlResult | null = null;
+
+      const tryFinalizeBothFailed = (): void => {
+        if (resolved || !lanDone || !cloudDone) {
+          return;
+        }
+        resolved = true;
+        resolve({
+          success: false,
+          tokenExpired: lastCloudRes !== null ? lastCloudRes.tokenExpired : false,
+          errorMessage: lastCloudRes !== null ? lastCloudRes.message : UserMessageUtil.ERR_DEVICE_OFFLINE
+        });
+      };
+
+      lanPromise.then((ok: boolean) => {
+        lanDone = true;
+        if (ok && !resolved) {
+          resolved = true;
+          this.markLanReachable(device.mac, fingerprint);
+          device.onlineChannel = GreeOnlineChannel.LAN;
+          resolve({
+            success: true,
+            tokenExpired: false,
+            errorMessage: ''
+          });
+          return;
+        }
+        tryFinalizeBothFailed();
+      }).catch(() => {
+        lanDone = true;
+        tryFinalizeBothFailed();
+      });
+
+      cloudPromise.then((cloudRes: GreeCloudControlResult) => {
+        cloudDone = true;
+        lastCloudRes = cloudRes;
+        if (cloudRes.tokenExpired) {
+          this.needRelogin = true;
+        }
+        if (cloudRes.success && !resolved) {
+          resolved = true;
+          device.onlineChannel = GreeOnlineChannel.CLOUD;
+          this.needRelogin = false;
+          resolve({
+            success: true,
+            tokenExpired: false,
+            errorMessage: ''
+          });
+          return;
+        }
+        tryFinalizeBothFailed();
+      }).catch(() => {
+        cloudDone = true;
+        tryFinalizeBothFailed();
+      });
+    });
+  }
+
   private async refreshSingleDeviceInternal(
     device: GreeDeviceModel,
     isWifi: boolean,
@@ -445,28 +756,41 @@ export class AcControlViewModel {
   ): Promise<SingleRefreshOutcome> {
     const beforeSig: string = device.getCardDisplaySignature();
     const beforeChannel: GreeOnlineChannel = device.onlineChannel;
+    const fingerprint: string = this.syncNetworkFingerprint();
+    const wifiInfo: WifiSubnetInfo = !isCellular
+      ? NetworkUtil.getWifiSubnetInfo()
+      : { localIp: '', netmask: '', subnetBroadcast: '' };
+    const hasCloud: boolean = device.homeId.length > 0 || this.cloudSession !== null;
+    const canLan: boolean = this.canAttemptLan(device, wifiInfo, isWifi, isCellular, fingerprint);
+    const reachability: 'unknown' | 'reachable' | 'unreachable' = this.getLanReachability(device.mac, fingerprint);
+
     let result: SingleRefreshOutcome = {
       success: false,
       tokenExpired: false,
       errorMessage: ''
     };
 
-    if (!isCellular && isWifi && device.ip.length > 0 && device.key.length > 0 && device.isBound) {
+    if (canLan && device.isBound && hasCloud && reachability === 'unknown') {
+      result = await this.raceLanAndCloudStatus(device, fingerprint, bypassProtection);
+    } else if (canLan && device.isBound) {
       const lanOk: boolean = await GreeLocalService.getInstance().requestDeviceStatusAwait(
         device,
         LAN_STATUS_QUERY_TIMEOUT_MS
       );
       if (lanOk) {
+        this.markLanReachable(device.mac, fingerprint);
         device.onlineChannel = GreeOnlineChannel.LAN;
         result = {
           success: true,
           tokenExpired: false,
           errorMessage: ''
         };
+      } else {
+        this.markLanUnreachable(device.mac, fingerprint);
       }
     }
 
-    if (!result.success && (device.homeId.length > 0 || this.cloudSession !== null)) {
+    if (!result.success && hasCloud && !(canLan && device.isBound && reachability === 'unknown')) {
       const cloudRes: GreeCloudControlResult = await GreeCloudService.getInstance().fetchRemoteDeviceStatus(
         device,
         bypassProtection
@@ -489,9 +813,22 @@ export class AcControlViewModel {
           errorMessage: cloudRes.message
         };
       }
-    } else if (!result.success && !isCellular && isWifi && device.ip.length > 0) {
+    } else if (!result.success &&
+      !hasCloud &&
+      !isCellular &&
+      isWifi &&
+      device.ip.length > 0 &&
+      (wifiInfo.localIp.length === 0 || NetworkUtil.isSameSubnet(wifiInfo.localIp, device.ip, wifiInfo.netmask))) {
       const probe = await GreeLocalService.getInstance().addOrProbeDeviceByIp(device.ip, device.name);
       result.success = probe.responded;
+      if (probe.responded) {
+        this.markLanReachable(device.mac, fingerprint);
+        device.onlineChannel = GreeOnlineChannel.LAN;
+      }
+    }
+
+    if (!result.success && !result.tokenExpired) {
+      device.onlineChannel = GreeOnlineChannel.OFFLINE;
     }
 
     const sigChanged: boolean = device.getCardDisplaySignature() !== beforeSig;
@@ -513,6 +850,9 @@ export class AcControlViewModel {
     const device: GreeDeviceModel | null = this.getDevice(mac);
     if (device === null) {
       return false;
+    }
+    if (isManual) {
+      this.lanReachabilityByMac.delete(device.mac.toLowerCase());
     }
     this.refreshNetworkInfo();
     const isCellular: boolean = NetworkMonitorUtil.isCellularNetwork();
@@ -679,6 +1019,23 @@ export class AcControlViewModel {
     });
   }
 
+  private sanitizeModeDependentState(device: GreeDeviceModel, mode: GreeAcMode): void {
+    if (mode === GreeAcMode.DRY) {
+      device.tur = 0;
+      device.quiet = 0;
+      device.stHt = 0;
+    } else if (mode === GreeAcMode.COOL) {
+      device.stHt = 0;
+    } else if (mode === GreeAcMode.HEAT) {
+      device.blo = 0;
+    } else if (mode === GreeAcMode.FAN) {
+      device.stHt = 0;
+      device.blo = 0;
+      device.swhSlp = 0;
+      device.tur = 0;
+    }
+  }
+
   async setMode(mac: string, mode: GreeAcMode): Promise<void> {
     const device: GreeDeviceModel | null = this.getDevice(mac);
     if (device === null) {
@@ -688,23 +1045,47 @@ export class AcControlViewModel {
       await this.applyOptimisticAndSend(device, ['Pow', 'Mod'], [GreePowerState.ON, mode], () => {
         device.pow = GreePowerState.ON;
         device.mod = mode;
+        this.sanitizeModeDependentState(device, mode);
       });
     } else {
       await this.applyOptimisticAndSend(device, ['Mod'], [mode], () => {
         device.mod = mode;
+        this.sanitizeModeDependentState(device, mode);
       });
     }
   }
 
   async setFanSpeed(mac: string, speed: GreeFanSpeed): Promise<void> {
     const device: GreeDeviceModel | null = this.getDevice(mac);
-    if (device === null) {
+    if (device === null || device.mod === GreeAcMode.DRY) {
       return;
     }
     await this.applyOptimisticAndSend(device, ['WdSpd', 'Quiet', 'Tur'], [speed, 0, 0], () => {
       device.wdSpd = speed;
       device.quiet = 0;
       device.tur = 0;
+    });
+  }
+
+  async setQuietWind(mac: string): Promise<void> {
+    const device: GreeDeviceModel | null = this.getDevice(mac);
+    if (device === null || device.mod === GreeAcMode.DRY) {
+      return;
+    }
+    await this.applyOptimisticAndSend(device, ['Quiet', 'Tur'], [1, 0], () => {
+      device.quiet = 1;
+      device.tur = 0;
+    });
+  }
+
+  async setTurboWind(mac: string): Promise<void> {
+    const device: GreeDeviceModel | null = this.getDevice(mac);
+    if (device === null || device.mod === GreeAcMode.DRY || device.mod === GreeAcMode.FAN) {
+      return;
+    }
+    await this.applyOptimisticAndSend(device, ['Tur', 'Quiet'], [1, 0], () => {
+      device.tur = 1;
+      device.quiet = 0;
     });
   }
 
@@ -829,7 +1210,7 @@ export class AcControlViewModel {
         });
         break;
       case 'Quiet':
-        nextVal = device.quiet === 1 ? 0 : 1;
+        nextVal = device.quiet > 0 ? 0 : 1;
         await this.applyOptimisticAndSend(device, ['Quiet', 'Tur'], [nextVal, nextVal === 1 ? 0 : device.tur], () => {
           device.quiet = nextVal;
           if (nextVal === 1) {
@@ -873,12 +1254,16 @@ export class AcControlViewModel {
     mutateOptimistic: () => void
   ): Promise<void> {
     const snap: AcStateSnapshot = device.snapshotState();
+    const seq: number = ++this.controlSeqCounter;
     device.lastControlAt = Date.now();
+    device.lastControlSeq = seq;
     mutateOptimistic();
 
     const ok: boolean = await this.dispatchWithDualChannel(device, opt, p);
     if (!ok) {
-      device.restoreSnapshot(snap);
+      if (device.lastControlSeq === seq) {
+        device.restoreSnapshot(snap);
+      }
       return;
     }
     await StorageUtil.getInstance().upsertDevice(device.toPersistedInfo());
@@ -887,25 +1272,31 @@ export class AcControlViewModel {
 
   /**
    * Dual-mode router:
-   * 1) On Wi-Fi with LAN key/IP, try zero-latency UDP first.
-   * 2) On cellular or if LAN fails, immediately route via Cloud MQTT/Gateway.
+   * 1) On Wi-Fi with same-subnet IP and non-circuit-broken LAN state, try fast UDP first (<=900ms).
+   * 2) On cellular, different Wi-Fi subnet, or circuit-broken external Wi-Fi, skip LAN in 0ms and route via Cloud.
    */
   private async dispatchWithDualChannel(device: GreeDeviceModel, opt: string[], p: number[]): Promise<boolean> {
-    const wifiInfo: WifiSubnetInfo = NetworkUtil.getWifiSubnetInfo();
+    const fingerprint: string = this.syncNetworkFingerprint();
     const isCellular: boolean = NetworkMonitorUtil.isCellularNetwork();
-    const hasWifiIp: boolean = !isCellular && (NetworkMonitorUtil.isWifiNetwork() || wifiInfo.localIp.length > 0);
+    const wifiInfo: WifiSubnetInfo = !isCellular
+      ? NetworkUtil.getWifiSubnetInfo()
+      : { localIp: '', netmask: '', subnetBroadcast: '' };
+    const isWifi: boolean = !isCellular && (NetworkMonitorUtil.isWifiNetwork() || wifiInfo.localIp.length > 0);
     this.localIp = wifiInfo.localIp;
     this.broadcastIp = wifiInfo.subnetBroadcast;
 
-    if (hasWifiIp && device.ip.length > 0 && device.key.length > 0) {
+    if (this.canAttemptLan(device, wifiInfo, isWifi, isCellular, fingerprint)) {
       const lanOk: boolean = await GreeLocalService.getInstance().sendCommand(device, opt, p);
       if (lanOk) {
+        this.markLanReachable(device.mac, fingerprint);
         device.onlineChannel = GreeOnlineChannel.LAN;
         this.clearStatusBanner();
         this.refreshDesktopCards();
         return true;
       }
-      hilog.warn(DOMAIN, TAG, 'LAN UDP failed for %{public}s, falling back to Cloud', device.mac);
+      this.markLanUnreachable(device.mac, fingerprint);
+      hilog.warn(DOMAIN, TAG, 'LAN UDP failed for %{public}s (circuit-broken on %{public}s), falling back to Cloud',
+        device.mac, fingerprint);
     }
 
     if (device.homeId.length > 0 || this.cloudSession !== null) {
@@ -943,7 +1334,10 @@ export class AcControlViewModel {
       clearTimeout(timerId);
     });
     this.postCmdTimerByMac.clear();
+    this.lanReachabilityByMac.clear();
     NetworkMonitorUtil.stopListening();
+    GreeLocalService.getInstance().setLanConfirmedListener(null);
+    GreeLocalService.getInstance().setLanPollFilter(null);
     GreeLocalService.getInstance().removeListener(this.poolListener);
     await GreeCloudService.getInstance().disconnectMqtt();
     await GreeLocalService.getInstance().destroy();

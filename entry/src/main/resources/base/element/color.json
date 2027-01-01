@@ -2,11 +2,11 @@
   "color": [
     {
       "name": "start_window_background",
-      "value": "#F4F7FB"
+      "value": "#EDF4FC"
     },
     {
       "name": "gree_bg",
-      "value": "#F4F7FB"
+      "value": "#EDF4FC"
     },
     {
       "name": "gree_surface",
@@ -14,7 +14,7 @@
     },
     {
       "name": "gree_primary",
-      "value": "#0066CC"
+      "value": "#0A6CFF"
     },
     {
       "name": "gree_text_primary",
@@ -23,6 +23,58 @@
     {
       "name": "gree_text_secondary",
       "value": "#6B7280"
+    },
+    {
+      "name": "widget_bg_off",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "widget_bg_cool",
+      "value": "#EAF4FF"
+    },
+    {
+      "name": "widget_bg_heat",
+      "value": "#FFF2E8"
+    },
+    {
+      "name": "widget_bg_dry",
+      "value": "#F4F0FF"
+    },
+    {
+      "name": "widget_bg_fan",
+      "value": "#EAFBF4"
+    },
+    {
+      "name": "widget_bg_auto",
+      "value": "#EDF4FF"
+    },
+    {
+      "name": "widget_text_primary",
+      "value": "#182431"
+    },
+    {
+      "name": "widget_text_secondary",
+      "value": "#556274"
+    },
+    {
+      "name": "widget_text_muted",
+      "value": "#8A94A6"
+    },
+    {
+      "name": "widget_btn_bg",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "widget_power_off_bg",
+      "value": "#EEF2F6"
+    },
+    {
+      "name": "widget_switch_bg",
+      "value": "#E6F0FF"
+    },
+    {
+      "name": "widget_switch_text",
+      "value": "#0A6CFF"
     }
   ]
 }

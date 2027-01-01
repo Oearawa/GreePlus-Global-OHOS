@@ -4,12 +4,11 @@ import { formBindingData, formProvider } from '@kit.FormKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   GreeAcMode,
-  GreeFanSpeed,
   GreePowerState,
   GreeSwingUpDown
 } from '../constants/GreeConstants';
 import { AcModeThemePalette, getAcModeTheme } from '../theme/AcThemeHelper';
-import { GreeDeviceModel } from '../../model/GreeDeviceModel';
+import { formatEffectiveFanLabel, GreeDeviceModel } from '../../model/GreeDeviceModel';
 import { PersistedDeviceInfo } from '../../model/GreeProtocolTypes';
 import { StorageUtil } from './StorageUtil';
 
@@ -53,21 +52,6 @@ function formatCardModeText(isOn: boolean, mod: number): string {
       return '制热';
     default:
       return '制冷';
-  }
-}
-
-function formatCardFanText(wdSpd: number): string {
-  switch (wdSpd) {
-    case GreeFanSpeed.LOW:
-      return '低风';
-    case GreeFanSpeed.MEDIUM_LOW:
-    case GreeFanSpeed.MEDIUM:
-      return '中风';
-    case GreeFanSpeed.MEDIUM_HIGH:
-    case GreeFanSpeed.HIGH:
-      return '高风';
-    default:
-      return '自动';
   }
 }
 
@@ -125,14 +109,14 @@ export class CardRefreshUtil {
       isOn: isOn,
       mode: model.mod,
       modeText: formatCardModeText(isOn, model.mod),
-      fanText: formatCardFanText(model.wdSpd),
+      fanText: formatEffectiveFanLabel(model),
       swingOn: swingOn,
       swingText: swingOn ? '扫风' : '定格',
       setTempText: `${model.getDisplayTargetTemp()}`,
       indoorTempText: `${model.getDisplayIndoorTemp()}`,
       unitSymbol: unitSymbol,
       primaryColor: theme.primaryColor,
-      softBgColor: theme.softBgColor,
+      softBgColor: theme.ambientMidColor,
       dimension: dimension
     };
   }

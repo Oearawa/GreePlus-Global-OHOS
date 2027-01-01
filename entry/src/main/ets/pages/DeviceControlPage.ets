@@ -8,8 +8,11 @@ import {
   AcModeThemePalette,
   formatControlNavChannelText,
   getAcModeTheme,
-  getChannelDotColor
+  getChannelDotColor,
+  getChannelPillBg
 } from '../common/theme/AcThemeHelper';
+import { AppSurfacePalette, AppThemeManager } from '../common/theme/AppThemeManager';
+import { LiquidGlassHelper } from '../common/theme/LiquidGlassHelper';
 import { HapticUtil } from '../common/utils/HapticUtil';
 import { TempDialControl } from '../components/TempDialControl';
 import { GreeDeviceModel } from '../model/GreeDeviceModel';
@@ -37,29 +40,31 @@ const SWING_OPTIONS: SwingOption[] = [
   { level: 6, label: '5' }
 ];
 
-const FEATURE_GRID_ITEMS: FeatureGridItem[] = [
-  { col: 'Lig', title: '灯光', symbol: $r('sys.symbol.lightbulb') },
-  { col: 'SwhSlp', title: '睡眠', symbol: $r('sys.symbol.moon_fill') },
-  { col: 'Tur', title: '强劲', symbol: $r('sys.symbol.bolt_1') },
-  { col: 'Quiet', title: '静音', symbol: $r('sys.symbol.speaker_slash') },
-  { col: 'StHt', title: '辅热', symbol: $r('sys.symbol.flame_fill') },
-  { col: 'Health', title: '健康', symbol: $r('sys.symbol.leaf_fill') },
-  { col: 'Blo', title: '干燥', symbol: $r('sys.symbol.sun_max') },
-  { col: 'Air', title: '换气', symbol: $r('sys.symbol.wind') }
-];
+const FEATURE_LIGHT: FeatureGridItem = { col: 'Lig', title: '灯光', symbol: $r('sys.symbol.lightbulb') };
+const FEATURE_SLEEP: FeatureGridItem = { col: 'SwhSlp', title: '睡眠', symbol: $r('sys.symbol.moon_fill') };
+const FEATURE_AUX_HEAT: FeatureGridItem = { col: 'StHt', title: '辅热', symbol: $r('sys.symbol.flame_fill') };
+const FEATURE_X_FAN: FeatureGridItem = { col: 'Blo', title: '干燥', symbol: $r('sys.symbol.sun_max') };
+const FEATURE_HEALTH: FeatureGridItem = { col: 'Health', title: '健康', symbol: $r('sys.symbol.leaf_fill') };
+const FEATURE_AIR: FeatureGridItem = { col: 'Air', title: '换气', symbol: $r('sys.symbol.wind') };
 
 @Entry
 @ComponentV2
 struct DeviceControlPage {
   private readonly vm: AcControlViewModel = AcControlViewModel.getInstance();
+  private readonly themeMgr: AppThemeManager = AppThemeManager.getInstance();
   @Local private targetMac: string = '';
   @Local private showDeviceInfoModal: boolean = false;
   @Local private showRenameModal: boolean = false;
   @Local private showDeleteConfirmModal: boolean = false;
   @Local private renameInput: string = '';
   @Local private isPullRefreshing: boolean = false;
+  @Local private isPageVisible: boolean = true;
   private pollTimerId: number = -1;
   private readonly pollIntervalMs: number = 12000;
+
+  private getSurface(): AppSurfacePalette {
+    return this.themeMgr.getSurface();
+  }
 
   aboutToAppear(): void {
     const rawParams: Object = this.getUIContext().getRouter().getParams();
@@ -74,11 +79,13 @@ struct DeviceControlPage {
   }
 
   onPageShow(): void {
+    this.isPageVisible = true;
     this.refreshActiveDevice(false).catch(() => {});
     this.startForegroundPolling();
   }
 
   onPageHide(): void {
+    this.isPageVisible = false;
     this.stopForegroundPolling();
   }
 
@@ -89,6 +96,13 @@ struct DeviceControlPage {
   private startForegroundPolling(): void {
     this.stopForegroundPolling();
     this.pollTimerId = setInterval(() => {
+      const dev: GreeDeviceModel | null = this.getCurrentDevice();
+      if (dev !== null &&
+        dev.onlineChannel === GreeOnlineChannel.LAN &&
+        dev.lastLanSeenMs > 0 &&
+        Date.now() - dev.lastLanSeenMs < 7000) {
+        return;
+      }
       this.refreshActiveDevice(false).catch(() => {});
     }, this.pollIntervalMs);
   }
@@ -100,12 +114,12 @@ struct DeviceControlPage {
     }
   }
 
-  private async refreshActiveDevice(isManual: boolean): Promise<void> {
+  private async refreshActiveDevice(isManual: boolean): Promise<boolean> {
     const dev: GreeDeviceModel | null = this.getCurrentDevice();
     if (dev === null) {
-      return;
+      return false;
     }
-    await this.vm.refreshSingleDevice(dev.mac, isManual, isManual);
+    return await this.vm.refreshSingleDevice(dev.mac, isManual, isManual);
   }
 
   private getCurrentDevice(): GreeDeviceModel | null {
@@ -118,9 +132,9 @@ struct DeviceControlPage {
   private getTheme(): AcModeThemePalette {
     const dev: GreeDeviceModel | null = this.getCurrentDevice();
     if (dev !== null) {
-      return getAcModeTheme(dev.pow, dev.mod);
+      return getAcModeTheme(dev.pow, dev.mod, this.themeMgr.isDark);
     }
-    return getAcModeTheme(GreePowerState.OFF, GreeAcMode.COOL);
+    return getAcModeTheme(GreePowerState.OFF, GreeAcMode.COOL, this.themeMgr.isDark);
   }
 
   private isDeviceOn(): boolean {
@@ -143,16 +157,27 @@ struct DeviceControlPage {
     return dev !== null ? dev.onlineChannel : GreeOnlineChannel.OFFLINE;
   }
 
+  private getVisibleFeatureItems(): FeatureGridItem[] {
+    const dev: GreeDeviceModel | null = this.getCurrentDevice();
+    const mode: GreeAcMode = dev !== null ? dev.mod as GreeAcMode : GreeAcMode.COOL;
+    if (mode === GreeAcMode.HEAT) {
+      return [FEATURE_LIGHT, FEATURE_SLEEP, FEATURE_AUX_HEAT, FEATURE_HEALTH, FEATURE_AIR];
+    }
+    if (mode === GreeAcMode.COOL || mode === GreeAcMode.DRY) {
+      return [FEATURE_LIGHT, FEATURE_SLEEP, FEATURE_X_FAN, FEATURE_HEALTH, FEATURE_AIR];
+    }
+    if (mode === GreeAcMode.FAN) {
+      return [FEATURE_LIGHT, FEATURE_HEALTH, FEATURE_AIR];
+    }
+    return [FEATURE_LIGHT, FEATURE_SLEEP, FEATURE_HEALTH, FEATURE_AIR];
+  }
+
   private isFeatureTileActive(device: GreeDeviceModel, col: string): boolean {
     switch (col) {
       case 'Lig':
         return device.lig === 1;
       case 'SwhSlp':
         return device.swhSlp === 1;
-      case 'Tur':
-        return device.tur === 1;
-      case 'Quiet':
-        return device.quiet === 1;
       case 'StHt':
         return device.stHt === 1;
       case 'Health':
@@ -202,34 +227,8 @@ struct DeviceControlPage {
     }
   }
 
-  private isCurrentTileActive(col: string): boolean {
-    const dev: GreeDeviceModel | null = this.getCurrentDevice();
-    return dev !== null && this.isFeatureTileActive(dev, col);
-  }
-
-  private handleFeatureTileClick(device: GreeDeviceModel, col: string): void {
-    HapticUtil.tick();
-    this.vm.toggleFeature(device.mac, col);
-  }
-
-  private handleCurrentTileClick(col: string): void {
-    const dev: GreeDeviceModel | null = this.getCurrentDevice();
-    if (dev !== null) {
-      this.handleFeatureTileClick(dev, col);
-    }
-  }
-
   private getCurrentMoreMenuItems(): MenuElement[] {
     return [
-      {
-        value: '刷新状态',
-        action: () => {
-          const dev: GreeDeviceModel | null = this.getCurrentDevice();
-          if (dev !== null) {
-            this.vm.refreshSingleDevice(dev.mac, true, true).catch(() => {});
-          }
-        }
-      },
       {
         value: '重命名设备',
         action: () => {
@@ -306,100 +305,254 @@ struct DeviceControlPage {
     return '--';
   }
 
+  private isFeatureActive(col: string): boolean {
+    const dev: GreeDeviceModel | null = this.getCurrentDevice();
+    if (dev === null || dev.pow !== GreePowerState.ON) {
+      return false;
+    }
+    return this.isFeatureTileActive(dev, col);
+  }
+
+  private getDeviceInfoValue(field: string): string {
+    switch (field) {
+      case 'name':
+        return this.getDeviceName();
+      case 'channel':
+        return formatControlNavChannelText(this.getDeviceChannel());
+      case 'model':
+        return this.getDeviceModelText();
+      case 'ver':
+        return this.getDeviceVerText();
+      case 'ip':
+        return this.getDeviceIpText();
+      case 'mac':
+        return this.getDeviceMacText();
+      default:
+        return '--';
+    }
+  }
+
   @Builder
-  infoRow(label: string, value: string) {
+  infoRow(label: string, field: string) {
     Row() {
       Text(label)
         .fontSize(14)
-        .fontColor('#666666')
+        .fontColor(this.getSurface().textSecondary)
       Blank()
-      Text(value)
+      Text(this.getDeviceInfoValue(field))
         .fontSize(14)
         .fontWeight(FontWeight.Medium)
-        .fontColor('#182431')
+        .fontColor(this.getSurface().textPrimary)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .constraintSize({ maxWidth: '62%' })
+        .constraintSize({ maxWidth: '64%' })
     }
     .width('100%')
     .padding({ top: 10, bottom: 10 })
   }
 
-  build() {
-    Stack({ alignContent: Alignment.Center }) {
-      Column({ space: 0 }) {
-        // 顶部导航栏
-        Row({ space: 12 }) {
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.chevron_left'))
-              .fontSize(20)
-              .fontColor(['#182431'])
-          }
-          .width(40)
-          .height(40)
-          .backgroundColor('#B3FFFFFF')
-          .shadow({ radius: 8, color: '#0A000000', offsetX: 0, offsetY: 2 })
-          .onClick(() => {
-            this.getUIContext().getRouter().back();
-          })
+  @Builder
+  swingSegmentRow(isUpDown: boolean) {
+    Column({ space: 10 }) {
+      Row() {
+        Text(isUpDown ? '上下风向' : '左右风向')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.getSurface().textPrimary)
+        Blank()
+        Text(this.isDeviceOn()
+          ? this.formatSwingStatusText(isUpDown ? this.getSwUpDnLevel() : this.getSwingLfRigLevel())
+          : '未开启')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.isDeviceOn() ? this.getTheme().primaryColor : this.getSurface().textMuted)
+      }
+      .width('100%')
 
-          Column({ space: 3 }) {
-            Text(this.getDeviceName())
-              .fontSize(18)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#182431')
+      Row({ space: 4 }) {
+        ForEach(SWING_OPTIONS, (item: SwingOption) => {
+          Button({ type: ButtonType.Normal, stateEffect: true }) {
+            Text(item.label)
+              .fontSize(12)
+              .fontWeight(this.isDeviceOn() &&
+                (isUpDown ? this.getSwUpDnLevel() : this.getSwingLfRigLevel()) === item.level
+                ? FontWeight.Medium : FontWeight.Regular)
+              .fontColor(this.isDeviceOn() &&
+                (isUpDown ? this.getSwUpDnLevel() : this.getSwingLfRigLevel()) === item.level
+                ? this.getTheme().primaryColor : this.getSurface().textSecondary)
               .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-            if (this.getCurrentDevice() !== null) {
-              Row({ space: 6 }) {
-                Circle()
-                  .width(6)
-                  .height(6)
-                  .fill(getChannelDotColor(this.getDeviceChannel()))
-                Text(formatControlNavChannelText(this.getDeviceChannel()))
-                  .fontSize(12)
-                  .fontColor('#666666')
-              }
-            }
           }
           .layoutWeight(1)
-          .alignItems(HorizontalAlign.Center)
-
-          if (this.getCurrentDevice() !== null) {
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph($r('sys.symbol.more'))
-                .fontSize(20)
-                .fontColor(['#182431'])
+          .height(36)
+          .padding(0)
+          .backgroundColor(this.isDeviceOn() &&
+            (isUpDown ? this.getSwUpDnLevel() : this.getSwingLfRigLevel()) === item.level
+            ? this.getSurface().tileSelectedBg : Color.Transparent)
+          .border({
+            width: this.isDeviceOn() &&
+              (isUpDown ? this.getSwUpDnLevel() : this.getSwingLfRigLevel()) === item.level ? 1 : 0,
+            color: this.getSurface().tileSelectedBorder,
+            radius: 12
+          })
+          .borderRadius(12)
+          .shadow(this.isDeviceOn() &&
+            (isUpDown ? this.getSwUpDnLevel() : this.getSwingLfRigLevel()) === item.level
+            ? { radius: 10, color: this.getSurface().tileSelectedShadow, offsetX: 0, offsetY: 3 }
+            : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 })
+          .enabled(this.isDeviceOn())
+          .onClick(() => {
+            if (isUpDown) {
+              this.handleSelectSwUpDn(item.level);
+            } else {
+              this.handleSelectSwingLfRig(item.level);
             }
-            .width(40)
-            .height(40)
-            .backgroundColor('#B3FFFFFF')
-            .shadow({ radius: 8, color: '#0A000000', offsetX: 0, offsetY: 2 })
-            .bindMenu(this.getCurrentMoreMenuItems())
-          } else {
-            Blank()
-              .width(40)
-              .height(40)
+          })
+        }, (item: SwingOption) => `${isUpDown ? 'ud' : 'lr'}_${item.level}`)
+      }
+      .width('100%')
+      .padding(4)
+      .borderRadius(16)
+      .backgroundColor(this.getSurface().trackBg)
+      .opacity(this.isDeviceOn() ? 1 : 0.45)
+    }
+    .width('100%')
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      // Ambient Dynamic Liquid Aurora Canvas (seamless full-screen radial gradients)
+      Stack() {
+        Column()
+          .width('100%')
+          .height('100%')
+          .linearGradient({
+            angle: 175,
+            colors: [
+              [this.getTheme().glowTopColor, 0.0],
+              [this.getTheme().ambientMidColor, 0.46],
+              [this.getTheme().ambientBottomColor, 1.0]
+            ]
+          })
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+          .animation({ duration: 500, curve: Curve.EaseInOut })
+
+        Column()
+          .width('100%')
+          .height('100%')
+          .radialGradient({
+            center: ['78%', '10%'],
+            radius: '68%',
+            colors: [
+              [this.getTheme().orbPrimaryColor, 0.0],
+              [this.getTheme().orbPrimaryZero, 1.0]
+            ]
+          })
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+          .animation({ duration: 550, curve: Curve.EaseInOut })
+
+        Column()
+          .width('100%')
+          .height('100%')
+          .radialGradient({
+            center: ['14%', '48%'],
+            radius: '58%',
+            colors: [
+              [this.getTheme().orbSecondaryColor, 0.0],
+              [this.getTheme().orbSecondaryZero, 1.0]
+            ]
+          })
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+          .animation({ duration: 550, curve: Curve.EaseInOut })
+      }
+      .width('100%')
+      .height('100%')
+      .hitTestBehavior(HitTestMode.None)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+
+      // Foreground Content Column
+      Column({ space: 0 }) {
+        // Floating Liquid Glass Header
+        Row() {
+          Row() {
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              SymbolGlyph($r('sys.symbol.chevron_left'))
+                .fontSize(20)
+                .fontColor([this.getSurface().textPrimary])
+            }
+            .width(42)
+            .height(42)
+            .backgroundColor(this.getSurface().navButtonBg)
+            .border({ width: 1, color: this.getSurface().navButtonBorder, radius: 21 })
+            .shadow({ radius: 12, color: this.getSurface().navButtonShadow, offsetX: 0, offsetY: 4 })
+            .onClick(() => {
+              this.getUIContext().getRouter().back();
+            })
+
+            Column({ space: 4 }) {
+              Text(this.getDeviceName())
+                .fontSize(18)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.getSurface().textPrimary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+              if (this.getCurrentDevice() !== null) {
+                Row({ space: 5 }) {
+                  Circle({ width: 6, height: 6 })
+                    .fill(getChannelDotColor(this.getDeviceChannel(), this.themeMgr.isDark))
+                  Text(formatControlNavChannelText(this.getDeviceChannel()))
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.getSurface().channelPillText)
+                }
+                .padding({ left: 9, right: 9, top: 3, bottom: 3 })
+                .borderRadius(999)
+                .backgroundColor(getChannelPillBg(this.getDeviceChannel(), this.themeMgr.isDark))
+              }
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Center)
+
+            if (this.getCurrentDevice() !== null) {
+              Button({ type: ButtonType.Circle, stateEffect: true }) {
+                SymbolGlyph($r('sys.symbol.more'))
+                  .fontSize(20)
+                  .fontColor([this.getSurface().textPrimary])
+              }
+              .width(42)
+              .height(42)
+              .backgroundColor(this.getSurface().navButtonBg)
+              .border({ width: 1, color: this.getSurface().navButtonBorder, radius: 21 })
+              .shadow({ radius: 12, color: this.getSurface().navButtonShadow, offsetX: 0, offsetY: 4 })
+              .bindMenu(this.getCurrentMoreMenuItems())
+            } else {
+              Blank()
+                .width(42)
+                .height(42)
+            }
           }
+          .width('100%')
+          .constraintSize({ maxWidth: 640 })
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
+        .justifyContent(FlexAlign.Center)
         .padding({ left: 16, right: 16, top: 10, bottom: 10 })
 
         if (this.getCurrentDevice() === null) {
           Column({ space: 14 }) {
             SymbolGlyph($r('sys.symbol.info_circle'))
               .fontSize(42)
-              .fontColor(['#9AA3B2'])
+              .fontColor([this.getSurface().textMuted])
             Text('未找到该设备或设备已被移除')
               .fontSize(15)
-              .fontColor('#666666')
+              .fontColor(this.getSurface().textSecondary)
             Button('返回设备列表', { type: ButtonType.Capsule })
-              .height(40)
-              .backgroundColor('#0A59F7')
+              .height(42)
+              .backgroundColor(this.getSurface().accentBlue)
               .fontColor('#FFFFFF')
               .fontSize(14)
-              .padding({ left: 22, right: 22 })
+              .padding({ left: 24, right: 24 })
               .onClick(() => {
                 this.getUIContext().getRouter().back();
               })
@@ -411,272 +564,230 @@ struct DeviceControlPage {
         } else {
           Refresh({ refreshing: $$this.isPullRefreshing }) {
             Scroll() {
-              Column({ space: 12 }) {
-              if (this.isDeviceOffline()) {
-                Row({ space: 8 }) {
-                  SymbolGlyph($r('sys.symbol.info_circle'))
-                    .fontSize(16)
-                    .fontColor(['#FA6400'])
-                  Text('空调当前离线，请检查供电或网络连接')
-                    .fontSize(12)
-                    .fontColor('#B85000')
-                    .layoutWeight(1)
-                }
-                .width('100%')
-                .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-                .backgroundColor('#FFF5EC')
-                .borderRadius(14)
-              } else if (this.vm.statusBanner.length > 0) {
-                Row({ space: 8 }) {
-                  SymbolGlyph($r('sys.symbol.info_circle'))
-                    .fontSize(15)
-                    .fontColor(['#E84026'])
-                  Text(this.vm.statusBanner)
-                    .fontSize(12)
-                    .fontColor('#C42E1B')
-                    .maxLines(2)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .layoutWeight(1)
-                }
-                .width('100%')
-                .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-                .backgroundColor('#FFF0EE')
-                .borderRadius(14)
-              }
-
-              // 核心温度、模式与风速控制区
-              TempDialControl({
-                device: this.getCurrentDevice() as GreeDeviceModel,
-                onTogglePower: () => {
-                  const dev: GreeDeviceModel | null = this.getCurrentDevice();
-                  if (dev !== null) {
-                    this.vm.togglePower(dev.mac);
-                  }
-                },
-                onStepTemp: (delta: number) => {
-                  const dev: GreeDeviceModel | null = this.getCurrentDevice();
-                  if (dev !== null) {
-                    this.vm.stepTargetTemperature(dev.mac, delta);
-                  }
-                },
-                onSetTemp: (targetDisplayTemp: number) => {
-                  const dev: GreeDeviceModel | null = this.getCurrentDevice();
-                  if (dev !== null) {
-                    this.vm.setTargetTemperatureDebounced(dev.mac, targetDisplayTemp);
-                  }
-                },
-                onToggleUnit: () => {
-                  const dev: GreeDeviceModel | null = this.getCurrentDevice();
-                  if (dev !== null) {
-                    this.vm.toggleTempUnit(dev.mac);
-                  }
-                },
-                onSelectMode: (mode: GreeAcMode) => {
-                  const dev: GreeDeviceModel | null = this.getCurrentDevice();
-                  if (dev !== null) {
-                    this.vm.setMode(dev.mac, mode);
-                  }
-                },
-                onSelectFanSpeed: (speed: GreeFanSpeed) => {
-                  const dev: GreeDeviceModel | null = this.getCurrentDevice();
-                  if (dev !== null) {
-                    this.vm.setFanSpeed(dev.mac, speed);
-                  }
-                }
-              })
-
-              // 独立风向调节卡片（上下风向 + 左右风向 7 档调节）
-              Column({ space: 14 }) {
-                // 上下风向
-                Column({ space: 10 }) {
-                  Row() {
-                    Text('上下风向')
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor('#182431')
-                    Blank()
-                    Text(this.isDeviceOn() ? this.formatSwingStatusText(this.getSwUpDnLevel()) : '未开启')
-                      .fontSize(13)
-                      .fontColor(this.isDeviceOn() ? this.getTheme().primaryColor : '#999999')
-                  }
-                  .width('100%')
-
-                  Row({ space: 4 }) {
-                    ForEach(SWING_OPTIONS, (item: SwingOption) => {
-                      Column() {
-                        Text(item.label)
-                          .fontSize(12)
-                          .fontWeight(this.isDeviceOn() && this.getSwUpDnLevel() === item.level
-                            ? FontWeight.Medium : FontWeight.Regular)
-                          .fontColor(this.isDeviceOn() && this.getSwUpDnLevel() === item.level
-                            ? '#FFFFFF' : '#666666')
-                          .maxLines(1)
-                      }
-                      .layoutWeight(1)
-                      .height(34)
-                      .justifyContent(FlexAlign.Center)
-                      .borderRadius(12)
-                      .backgroundColor(this.isDeviceOn() && this.getSwUpDnLevel() === item.level
-                        ? this.getTheme().primaryColor : Color.Transparent)
-                      .enabled(this.isDeviceOn())
-                      .animation({ duration: 180, curve: Curve.EaseOut })
-                      .onClick(() => {
-                        this.handleSelectSwUpDn(item.level);
-                      })
-                    }, (item: SwingOption) => `ud_${item.level}`)
-                  }
-                  .width('100%')
-                  .padding(4)
-                  .backgroundColor('#F1F3F5')
-                  .borderRadius(16)
-                  .opacity(this.isDeviceOn() ? 1 : 0.45)
-                }
-                .width('100%')
-
-                Divider().color('#F1F3F5')
-
-                // 左右风向
-                Column({ space: 10 }) {
-                  Row() {
-                    Text('左右风向')
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor('#182431')
-                    Blank()
-                    Text(this.isDeviceOn() ? this.formatSwingStatusText(this.getSwingLfRigLevel()) : '未开启')
-                      .fontSize(13)
-                      .fontColor(this.isDeviceOn() ? this.getTheme().primaryColor : '#999999')
-                  }
-                  .width('100%')
-
-                  Row({ space: 4 }) {
-                    ForEach(SWING_OPTIONS, (item: SwingOption) => {
-                      Column() {
-                        Text(item.label)
-                          .fontSize(12)
-                          .fontWeight(this.isDeviceOn() && this.getSwingLfRigLevel() === item.level
-                            ? FontWeight.Medium : FontWeight.Regular)
-                          .fontColor(this.isDeviceOn() && this.getSwingLfRigLevel() === item.level
-                            ? '#FFFFFF' : '#666666')
-                          .maxLines(1)
-                      }
-                      .layoutWeight(1)
-                      .height(34)
-                      .justifyContent(FlexAlign.Center)
-                      .borderRadius(12)
-                      .backgroundColor(this.isDeviceOn() && this.getSwingLfRigLevel() === item.level
-                        ? this.getTheme().primaryColor : Color.Transparent)
-                      .enabled(this.isDeviceOn())
-                      .animation({ duration: 180, curve: Curve.EaseOut })
-                      .onClick(() => {
-                        this.handleSelectSwingLfRig(item.level);
-                      })
-                    }, (item: SwingOption) => `lr_${item.level}`)
-                  }
-                  .width('100%')
-                  .padding(4)
-                  .backgroundColor('#F1F3F5')
-                  .borderRadius(16)
-                  .opacity(this.isDeviceOn() ? 1 : 0.45)
-                }
-                .width('100%')
-              }
-              .width('100%')
-              .padding(16)
-              .backgroundColor('#FFFFFF')
-              .borderRadius(20)
-              .shadow({ radius: 14, color: '#08000000', offsetX: 0, offsetY: 3 })
-
-              // 4×2 附加功能网格卡片
-              Column({ space: 12 }) {
-                Row() {
-                  Text('附加功能')
-                    .fontSize(15)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor('#182431')
-                  Blank()
-                  if (!this.isDeviceOn()) {
-                    Text('未开启')
-                      .fontSize(12)
-                      .fontColor('#999999')
-                  }
-                }
-                .width('100%')
-
-                Grid() {
-                  ForEach(FEATURE_GRID_ITEMS, (item: FeatureGridItem) => {
-                    GridItem() {
-                      Column({ space: 7 }) {
-                        SymbolGlyph(item.symbol)
-                          .fontSize(21)
-                          .fontColor([
-                            this.isDeviceOn() && this.isCurrentTileActive(item.col)
-                              ? '#FFFFFF'
-                              : '#555555'
-                          ])
-                        Text(item.title)
-                          .fontSize(12)
-                          .fontWeight(
-                            this.isDeviceOn() && this.isCurrentTileActive(item.col)
-                              ? FontWeight.Medium
-                              : FontWeight.Regular
-                          )
-                          .fontColor(
-                            this.isDeviceOn() && this.isCurrentTileActive(item.col)
-                              ? '#FFFFFF'
-                              : '#333333'
-                          )
-                          .maxLines(1)
-                      }
-                      .width('100%')
-                      .height('100%')
-                      .justifyContent(FlexAlign.Center)
-                      .alignItems(HorizontalAlign.Center)
-                      .borderRadius(14)
-                      .backgroundColor(
-                        this.isDeviceOn() && this.isCurrentTileActive(item.col)
-                          ? this.getTheme().primaryColor
-                          : '#F5F7FA'
-                      )
-                      .shadow(
-                        this.isDeviceOn() && this.isCurrentTileActive(item.col)
-                          ? { radius: 8, color: '#20000000', offsetX: 0, offsetY: 2 }
-                          : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 }
-                      )
-                      .enabled(this.isDeviceOn())
-                      .opacity(this.isDeviceOn() ? 1 : 0.45)
-                      .animation({ duration: 180, curve: Curve.EaseOut })
-                      .onClick(() => {
-                        this.handleCurrentTileClick(item.col);
-                      })
+              Column() {
+                Column({ space: 14 }) {
+                  if (this.isDeviceOffline()) {
+                    Row({ space: 8 }) {
+                      SymbolGlyph($r('sys.symbol.info_circle'))
+                        .fontSize(16)
+                        .fontColor([this.getSurface().warnColor])
+                      Text('空调当前离线，请检查供电或网络连接')
+                        .fontSize(12)
+                        .fontColor(this.getSurface().warnText)
+                        .layoutWeight(1)
                     }
-                  }, (item: FeatureGridItem) => item.col)
+                    .width('100%')
+                    .padding({ left: 14, right: 14, top: 11, bottom: 11 })
+                    .backgroundColor(this.getSurface().warnBg)
+                    .border({ width: 0.8, color: this.getSurface().warnBorder, radius: 16 })
+                    .borderRadius(16)
+                  } else if (this.vm.statusBanner.length > 0) {
+                    Row({ space: 8 }) {
+                      SymbolGlyph($r('sys.symbol.info_circle'))
+                        .fontSize(15)
+                        .fontColor([this.getSurface().dangerRed])
+                      Text(this.vm.statusBanner)
+                        .fontSize(12)
+                        .fontColor(this.getSurface().dangerText)
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                    }
+                    .width('100%')
+                    .padding({ left: 14, right: 14, top: 11, bottom: 11 })
+                    .backgroundColor(this.getSurface().dangerBg)
+                    .border({ width: 0.8, color: this.getSurface().dangerBorder, radius: 16 })
+                    .borderRadius(16)
+                  }
+
+                  // Core Thermostat + Mode + Unified Conflict-Free Wind Speed
+                  TempDialControl({
+                    device: this.getCurrentDevice() as GreeDeviceModel,
+                    isPageVisible: this.isPageVisible,
+                    onTogglePower: () => {
+                      const dev: GreeDeviceModel | null = this.getCurrentDevice();
+                      if (dev !== null) {
+                        this.vm.togglePower(dev.mac);
+                      }
+                    },
+                    onStepTemp: (delta: number) => {
+                      const dev: GreeDeviceModel | null = this.getCurrentDevice();
+                      if (dev !== null) {
+                        this.vm.stepTargetTemperature(dev.mac, delta);
+                      }
+                    },
+                    onSetTemp: (targetDisplayTemp: number) => {
+                      const dev: GreeDeviceModel | null = this.getCurrentDevice();
+                      if (dev !== null) {
+                        this.vm.setTargetTemperatureDebounced(dev.mac, targetDisplayTemp);
+                      }
+                    },
+                    onToggleUnit: () => {
+                      const dev: GreeDeviceModel | null = this.getCurrentDevice();
+                      if (dev !== null) {
+                        this.vm.toggleTempUnit(dev.mac);
+                      }
+                    },
+                    onSelectMode: (mode: GreeAcMode) => {
+                      const dev: GreeDeviceModel | null = this.getCurrentDevice();
+                      if (dev !== null) {
+                        this.vm.setMode(dev.mac, mode);
+                      }
+                    },
+                    onSelectFanSpeed: (speed: GreeFanSpeed) => {
+                      const dev: GreeDeviceModel | null = this.getCurrentDevice();
+                      if (dev !== null) {
+                        this.vm.setFanSpeed(dev.mac, speed);
+                      }
+                    },
+                    onSelectQuietWind: () => {
+                      const dev: GreeDeviceModel | null = this.getCurrentDevice();
+                      if (dev !== null) {
+                        this.vm.setQuietWind(dev.mac);
+                      }
+                    },
+                    onSelectTurboWind: () => {
+                      const dev: GreeDeviceModel | null = this.getCurrentDevice();
+                      if (dev !== null) {
+                        this.vm.setTurboWind(dev.mac);
+                      }
+                    }
+                  })
+
+                  // Airflow Direction Liquid Glass Card
+                  Column({ space: 16 }) {
+                    this.swingSegmentRow(true)
+
+                    Divider().color(this.getSurface().divider)
+
+                    this.swingSegmentRow(false)
+                  }
+                  .width('100%')
+                  .padding(18)
+                  .backgroundEffect(LiquidGlassHelper.cardBackdropEffect(
+                    this.getTheme().glassTintColor,
+                    this.themeMgr.isDark
+                  ))
+                  .border({ width: 1, color: this.getSurface().cardBorder, radius: 26 })
+                  .borderRadius(26)
+                  .shadow({ radius: 22, color: this.getSurface().cardShadow, offsetX: 0, offsetY: 8 })
+
+                  // Mode-Aware Comfort & Air Features Liquid Glass Card
+                  Column({ space: 12 }) {
+                    Row() {
+                      Text('舒适与空气')
+                        .fontSize(15)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(this.getSurface().textPrimary)
+                      Blank()
+                      if (!this.isDeviceOn()) {
+                        Text('未开启')
+                          .fontSize(12)
+                          .fontColor(this.getSurface().textMuted)
+                      }
+                    }
+                    .width('100%')
+
+                    Row({ space: 8 }) {
+                      ForEach(this.getVisibleFeatureItems(), (item: FeatureGridItem) => {
+                        Button({ type: ButtonType.Normal, stateEffect: true }) {
+                          Column({ space: 6 }) {
+                            SymbolGlyph(item.symbol)
+                              .fontSize(20)
+                              .fontColor([
+                                this.isFeatureActive(item.col)
+                                  ? this.getTheme().primaryColor : this.getSurface().textSecondary
+                              ])
+
+                            Text(item.title)
+                              .fontSize(12)
+                              .fontWeight(
+                                this.isFeatureActive(item.col)
+                                  ? FontWeight.Medium : FontWeight.Regular
+                              )
+                              .fontColor(
+                                this.isFeatureActive(item.col)
+                                  ? this.getTheme().primaryColor : this.getSurface().textSecondary
+                              )
+                              .maxLines(1)
+
+                            Circle({ width: 4, height: 4 })
+                              .fill(
+                                this.isFeatureActive(item.col)
+                                  ? this.getTheme().primaryColor : Color.Transparent
+                              )
+                          }
+                          .width('100%')
+                          .padding({ top: 12, bottom: 10 })
+                          .justifyContent(FlexAlign.Center)
+                          .alignItems(HorizontalAlign.Center)
+                        }
+                        .layoutWeight(1)
+                        .padding(0)
+                        .backgroundColor(
+                          this.isFeatureActive(item.col)
+                            ? this.getSurface().tileSelectedBg : this.getSurface().tileBg
+                        )
+                        .border({
+                          width: 1,
+                          color: this.isFeatureActive(item.col)
+                            ? this.getSurface().tileSelectedBorder : this.getSurface().tileBorder,
+                          radius: 16
+                        })
+                        .borderRadius(16)
+                        .shadow(
+                          this.isFeatureActive(item.col)
+                            ? { radius: 12, color: this.getSurface().tileSelectedShadow, offsetX: 0, offsetY: 4 }
+                            : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 }
+                        )
+                        .enabled(this.isDeviceOn())
+                        .opacity(this.isDeviceOn() ? 1 : 0.45)
+                        .onClick(() => {
+                          HapticUtil.tick();
+                          const dev: GreeDeviceModel | null = this.getCurrentDevice();
+                          if (dev !== null) {
+                            this.vm.toggleFeature(dev.mac, item.col);
+                          }
+                        })
+                      }, (item: FeatureGridItem) => `${item.col}_${this.getCurrentDevice()?.mod ?? 0}`)
+                    }
+                    .width('100%')
+                  }
+                  .width('100%')
+                  .padding(18)
+                  .backgroundEffect(LiquidGlassHelper.cardBackdropEffect(
+                    this.getTheme().glassTintColor,
+                    this.themeMgr.isDark
+                  ))
+                  .border({ width: 1, color: this.getSurface().cardBorder, radius: 26 })
+                  .borderRadius(26)
+                  .shadow({ radius: 22, color: this.getSurface().cardShadow, offsetX: 0, offsetY: 8 })
                 }
-                .columnsTemplate('1fr 1fr 1fr 1fr')
-                .rowsTemplate('1fr 1fr')
-                .rowsGap(10)
-                .columnsGap(10)
                 .width('100%')
-                .height(170)
+                .constraintSize({ maxWidth: 640 })
               }
               .width('100%')
-              .padding(16)
-              .backgroundColor('#FFFFFF')
-              .borderRadius(20)
-              .shadow({ radius: 14, color: '#08000000', offsetX: 0, offsetY: 3 })
+              .alignItems(HorizontalAlign.Center)
+              .padding({ left: 16, right: 16, top: 4, bottom: 32 })
             }
             .width('100%')
-            .padding({ left: 16, right: 16, top: 4, bottom: 28 })
+            .height('100%')
+            .scrollBar(BarState.Off)
+            .edgeEffect(EdgeEffect.Spring)
           }
-          .width('100%')
-          .height('100%')
-          .scrollBar(BarState.Off)
-          .edgeEffect(EdgeEffect.Spring)
-          }
-          .width('100%')
           .layoutWeight(1)
           .onRefreshing(() => {
-            this.refreshActiveDevice(true).finally(() => {
+            this.refreshActiveDevice(true).then((ok: boolean) => {
+              if (!ok && this.vm.statusBanner.length > 0) {
+                try {
+                  this.getUIContext().getPromptAction().showToast({
+                    message: this.vm.statusBanner,
+                    duration: 2000
+                  });
+                } catch {
+                }
+              }
+            }).finally(() => {
               setTimeout(() => {
                 this.isPullRefreshing = false;
               }, 400);
@@ -686,35 +797,26 @@ struct DeviceControlPage {
       }
       .width('100%')
       .height('100%')
-      .linearGradient({
-        angle: 180,
-        colors: [
-          [this.getTheme().glowTopColor, 0.0],
-          ['#F1F3F5', 0.42],
-          ['#F1F3F5', 1.0]
-        ]
-      })
-      .animation({ duration: 350, curve: Curve.EaseInOut })
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
 
-      // 弹窗 1：设备信息详情（收纳硬件与网络技术参数）
+      // Modal 1: Device Info
       if (this.showDeviceInfoModal && this.getCurrentDevice() !== null) {
         Column() {
-          Column({ space: 6 }) {
+          Column({ space: 4 }) {
             Row() {
               Text('设备信息')
                 .fontSize(18)
                 .fontWeight(FontWeight.Bold)
-                .fontColor('#182431')
+                .fontColor(this.getSurface().textPrimary)
               Blank()
               Button({ type: ButtonType.Circle }) {
                 SymbolGlyph($r('sys.symbol.xmark'))
                   .fontSize(15)
-                  .fontColor(['#666666'])
+                  .fontColor([this.getSurface().textSecondary])
               }
-              .width(30)
-              .height(30)
-              .backgroundColor('#F1F3F5')
+              .width(32)
+              .height(32)
+              .backgroundColor(this.getSurface().secondaryBtnBg)
               .onClick(() => {
                 this.showDeviceInfoModal = false;
               })
@@ -722,22 +824,22 @@ struct DeviceControlPage {
             .width('100%')
             .margin({ bottom: 8 })
 
-            this.infoRow('设备名称', this.getDeviceName())
-            Divider().color('#F1F3F5')
-            this.infoRow('连接方式', formatControlNavChannelText(this.getDeviceChannel()))
-            Divider().color('#F1F3F5')
-            this.infoRow('设备型号', this.getDeviceModelText())
-            Divider().color('#F1F3F5')
-            this.infoRow('固件版本', this.getDeviceVerText())
-            Divider().color('#F1F3F5')
-            this.infoRow('网络地址', this.getDeviceIpText())
-            Divider().color('#F1F3F5')
-            this.infoRow('设备标识', this.getDeviceMacText())
+            this.infoRow('设备名称', 'name')
+            Divider().color(this.getSurface().divider)
+            this.infoRow('连接方式', 'channel')
+            Divider().color(this.getSurface().divider)
+            this.infoRow('设备型号', 'model')
+            Divider().color(this.getSurface().divider)
+            this.infoRow('固件版本', 'ver')
+            Divider().color(this.getSurface().divider)
+            this.infoRow('网络地址', 'ip')
+            Divider().color(this.getSurface().divider)
+            this.infoRow('设备标识', 'mac')
 
             Button('知道了', { type: ButtonType.Capsule })
               .width('100%')
-              .height(42)
-              .backgroundColor('#0A59F7')
+              .height(44)
+              .backgroundColor(this.getTheme().primaryColor)
               .fontColor('#FFFFFF')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
@@ -749,15 +851,19 @@ struct DeviceControlPage {
           .width('86%')
           .constraintSize({ maxWidth: 360 })
           .padding(22)
-          .backgroundColor('#FFFFFF')
-          .borderRadius(24)
-          .shadow({ radius: 28, color: '#26000000', offsetX: 0, offsetY: 10 })
+          .backgroundEffect(LiquidGlassHelper.cardBackdropEffect(
+            this.getSurface().modalGlassTint,
+            this.themeMgr.isDark
+          ))
+          .border({ width: 1, color: this.getSurface().modalBorder, radius: 28 })
+          .borderRadius(28)
+          .shadow({ radius: 30, color: this.getSurface().modalShadow, offsetX: 0, offsetY: 12 })
           .onClick(() => {
           })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#4D000000')
+        .backgroundColor(this.getSurface().modalBackdrop)
         .justifyContent(FlexAlign.Center)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .onClick(() => {
@@ -765,20 +871,24 @@ struct DeviceControlPage {
         })
       }
 
-      // 弹窗 2：重命名设备
+      // Modal 2: Rename Device
       if (this.showRenameModal && this.getCurrentDevice() !== null) {
         Column() {
           Column({ space: 14 }) {
             Text('重命名设备')
               .fontSize(18)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#182431')
+              .fontColor(this.getSurface().textPrimary)
               .width('100%')
 
             TextInput({ placeholder: '请输入新的设备名称', text: this.renameInput })
               .height(46)
-              .borderRadius(12)
-              .backgroundColor('#F5F7FA')
+              .backgroundColor(this.getSurface().inputBg)
+              .fontColor(this.getSurface().textPrimary)
+              .placeholderColor(this.getSurface().textMuted)
+              .caretColor(this.getSurface().accentBlue)
+              .border({ width: 0.8, color: this.getSurface().inputBorder, radius: 14 })
+              .borderRadius(14)
               .fontSize(15)
               .padding({ left: 14, right: 14 })
               .onChange((val: string) => {
@@ -789,8 +899,8 @@ struct DeviceControlPage {
               Button('取消', { type: ButtonType.Capsule })
                 .layoutWeight(1)
                 .height(42)
-                .backgroundColor('#F1F3F5')
-                .fontColor('#182431')
+                .backgroundColor(this.getSurface().secondaryBtnBg)
+                .fontColor(this.getSurface().textPrimary)
                 .fontSize(15)
                 .onClick(() => {
                   this.showRenameModal = false;
@@ -799,7 +909,7 @@ struct DeviceControlPage {
               Button('保存', { type: ButtonType.Capsule })
                 .layoutWeight(1)
                 .height(42)
-                .backgroundColor('#0A59F7')
+                .backgroundColor(this.getSurface().accentBlue)
                 .fontColor('#FFFFFF')
                 .fontSize(15)
                 .onClick(() => {
@@ -815,30 +925,39 @@ struct DeviceControlPage {
           .width('86%')
           .constraintSize({ maxWidth: 340 })
           .padding(22)
-          .backgroundColor('#FFFFFF')
-          .borderRadius(24)
-          .shadow({ radius: 28, color: '#26000000', offsetX: 0, offsetY: 10 })
+          .backgroundEffect(LiquidGlassHelper.cardBackdropEffect(
+            this.getSurface().modalGlassTint,
+            this.themeMgr.isDark
+          ))
+          .border({ width: 1, color: this.getSurface().modalBorder, radius: 28 })
+          .borderRadius(28)
+          .shadow({ radius: 30, color: this.getSurface().modalShadow, offsetX: 0, offsetY: 12 })
+          .onClick(() => {
+          })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#4D000000')
+        .backgroundColor(this.getSurface().modalBackdrop)
         .justifyContent(FlexAlign.Center)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+        .onClick(() => {
+          this.showRenameModal = false;
+        })
       }
 
-      // 弹窗 3：移除设备二次确认
+      // Modal 3: Confirm Device Removal
       if (this.showDeleteConfirmModal && this.getCurrentDevice() !== null) {
         Column() {
           Column({ space: 14 }) {
             Text('移除设备')
               .fontSize(18)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#182431')
+              .fontColor(this.getSurface().textPrimary)
               .width('100%')
 
-            Text(`确定要移除「${this.getDeviceName()}」吗？移除后如需控制，可重新扫描局域网或同步云端设备。`)
+            Text(`确定要移除「${this.getDeviceName()}」吗？移除后如需控制，可重新查找附近空调或同步账号设备。`)
               .fontSize(14)
-              .fontColor('#555555')
+              .fontColor(this.getSurface().textSecondary)
               .lineHeight(20)
               .width('100%')
 
@@ -846,8 +965,8 @@ struct DeviceControlPage {
               Button('取消', { type: ButtonType.Capsule })
                 .layoutWeight(1)
                 .height(42)
-                .backgroundColor('#F1F3F5')
-                .fontColor('#182431')
+                .backgroundColor(this.getSurface().secondaryBtnBg)
+                .fontColor(this.getSurface().textPrimary)
                 .fontSize(15)
                 .onClick(() => {
                   this.showDeleteConfirmModal = false;
@@ -856,7 +975,7 @@ struct DeviceControlPage {
               Button('确认移除', { type: ButtonType.Capsule })
                 .layoutWeight(1)
                 .height(42)
-                .backgroundColor('#E84026')
+                .backgroundColor(this.getSurface().dangerRed)
                 .fontColor('#FFFFFF')
                 .fontSize(15)
                 .onClick(async () => {
@@ -874,15 +993,24 @@ struct DeviceControlPage {
           .width('86%')
           .constraintSize({ maxWidth: 340 })
           .padding(22)
-          .backgroundColor('#FFFFFF')
-          .borderRadius(24)
-          .shadow({ radius: 28, color: '#26000000', offsetX: 0, offsetY: 10 })
+          .backgroundEffect(LiquidGlassHelper.cardBackdropEffect(
+            this.getSurface().modalGlassTint,
+            this.themeMgr.isDark
+          ))
+          .border({ width: 1, color: this.getSurface().modalBorder, radius: 28 })
+          .borderRadius(28)
+          .shadow({ radius: 30, color: this.getSurface().modalShadow, offsetX: 0, offsetY: 12 })
+          .onClick(() => {
+          })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#4D000000')
+        .backgroundColor(this.getSurface().modalBackdrop)
         .justifyContent(FlexAlign.Center)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+        .onClick(() => {
+          this.showDeleteConfirmModal = false;
+        })
       }
     }
     .width('100%')
